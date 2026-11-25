@@ -11,7 +11,7 @@
  *      而是读出桌面端 `app-auth/token.json` 并解密（钥匙串 safeStorage）；
  *   3. `auth.loader` 为每个账号造一个 fetch：每个请求现签 ts/nonce，
  *      带上 JWT、设备指纹、网关 apiKey，发到 TeleAgent 自己的网关；
- *   4. `auth.usage` 报积分余额与套餐（`magpie quota` / `GET /v1/magpie/quotas`）；
+ *   4. `auth.usage` 报积分余额、套餐与月度配额环（`magpie quota` / `GET /v1/magpie/quotas`）；
  *   5. `auth.checkin` 按下每日签到（幂等，已领就短路）；
  *   6. `tool` 给 agent 一个只读的 `points`（对外是全名 `<插件短名>_points`）；
  *   7. `chat.headers` 补厂商的会话头。
@@ -282,6 +282,9 @@ export default async function TeleAgentPlugin(input = {}) {
        * 用量只反映 portal 状态：cookie 与模型 JWT 是独立凭据。
        * 所有结果均保留模型登录状态，避免 tab 刷新因积分错误将账号标为过期，
        * 也避免一次成功的积分查询清除模型侧真正的登录失效标记。
+       *
+       * 窗口：余额一个（预付钱包式，没有 used/limit，不参与「用尽」判断），
+       * 另把 /points/detail 的 groups 折成配额环（本月总盘 / 月度赠礼 / 滚动签到积分）。
        */
       async usage(getAuth) {
         const { error } = checkAppVersion()
@@ -306,12 +309,13 @@ export default async function TeleAgentPlugin(input = {}) {
           return { signIn: 'kept', error: points.error ?? '读取积分失败', windows: [] }
         }
         const windows = [{
-          // balance：预付钱包式余额，没有 used/limit，不参与「用尽」判断
+          // balance：预付钱包式余额，没有 used/limit，不参与「用尽」判断；
+          // 也不挂 runsOutAt——余额不清零，只有部分积分包过期，
+          // 到期时间由下面的配额环各自携带，避免把账号标成「某天用尽」
           name: '积分余额',
           balance: Number(points.balance ?? 0),
           unit: '积分',
-          ...(points.expiresAt ? { runsOutAt: points.expiresAt } : {}),
-        }]
+        }, ...portalQuotaWindows(points.groups)]
         return {
           signIn: 'kept',
           plan: center.ok ? (center.planName ?? undefined) : undefined,
@@ -461,6 +465,96 @@ function safePortalAuth(scope) {
   } catch {
     return null
   }
+}
+
+/**
+ * portal 的北京时间字符串（"2026-11-30 23:59:59"）→ ISO（带 +08:00）；
+ * 解析不了（含 null/undefined）返回 null，调用方自行省略该字段。
+ */
+function beijingIso(value) {
+  const s = String(value ?? '').trim().replace(' ', 'T')
+  if (!/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?)?$/.test(s)) return null
+  const t = Date.parse(s + (s.length === 10 ? 'T00:00:00' : '') + '+08:00')
+  return Number.isFinite(t) ? new Date(t).toISOString() : null
+}
+
+/** 积分数值显示：去掉无意义的小数尾巴（343.49 保持，3700.00 → 3700） */
+function fmtPoints(n) {
+  const v = Number(n)
+  return Number.isFinite(v) ? String(Math.round(v * 100) / 100) : '0'
+}
+
+/**
+ * 一个配额环（used 是百分比，与 magpie 其他插件的窗口一致）。
+ * 周期盘（月初发放、月末重置，下月 1 日发新盘）挂 resetsAt(+span)，
+ * magpie 据此显示「重置于 …」；到期即作废的（滚动签到、一次性礼）挂 runsOutAt。
+ */
+function quotaWindow(name, used, limit, { runsOutAt, resetsAt, span } = {}) {
+  return {
+    name,
+    used: limit > 0 ? (100 * used) / limit : 0,
+    amount: used,
+    limit,
+    display: `${fmtPoints(used)} / ${fmtPoints(limit)}`,
+    unit: '积分',
+    ...(runsOutAt ? { runsOutAt } : {}),
+    ...(resetsAt ? { resetsAt, ...(span ? { span } : {}) } : {}),
+  }
+}
+
+/** 是否整月窗口：月初 1 日 00:00:00 起、当月最后一天 23:59:59 止（周期盘的形状） */
+function isCalendarMonth(startValue, endValue) {
+  const s = /^(\d{4})-(\d{2})-01 00:00(?::00)?$/.exec(String(startValue ?? ''))
+  const e = /^(\d{4})-(\d{2})-(\d{2}) 23:59(?::59)?$/.exec(String(endValue ?? ''))
+  if (!s || !e || s[1] !== e[1] || s[2] !== e[2]) return false
+  const lastDay = new Date(Date.UTC(Number(e[1]), Number(e[2]), 0)).getUTCDate()
+  return Number(e[3]) === lastDay
+}
+
+/**
+ * 把 /points/detail 的 groups 折叠成配额环：
+ * - 聚合行（isAggregated）是整月发放的合计总盘，不单独画环，只取其 subItems 明细；
+ * - 每日登录积分（planCode bp_sys_daily_login）逐笔都是 100 分、滚动 30 天过期，
+ *   单画没有信息量，合并成一个环（runsOutAt 取最早过期的一笔）；
+ * - 其余明细（月度积分赠礼、首登礼等）各一个环；
+ * - 整月周期盘挂 resetsAt(+span) 供 magpie 显示「重置于 …」，
+ *   滚动签到与一次性礼挂 runsOutAt（到期作废）。
+ * 余额窗口不在里头——usage() 单独给。
+ */
+function portalQuotaWindows(groups) {
+  const windows = []
+  for (const group of Array.isArray(groups) ? groups : []) {
+    const daily = { used: 0, limit: 0, runsOutAt: null }
+    const addRow = (item) => {
+      const limit = Number(item?.totalQuota) || 0
+      if (limit <= 0) return
+      const used = Number(item?.usedQuota) || 0
+      const runsOutAt = beijingIso(item?.effectiveEnd)
+      const start = beijingIso(item?.effectiveStart)
+      // 整月周期盘（月初发的月度赠礼）到期重置，滚动签到与一次性礼到期作废
+      const monthly = item?.planCode === 'bp_sys_monthly_basic' || isCalendarMonth(item?.effectiveStart, item?.effectiveEnd)
+      const span = monthly && start && runsOutAt && Date.parse(runsOutAt) > Date.parse(start)
+        ? (Date.parse(runsOutAt) - Date.parse(start)) / 1000
+        : null
+      const tail = monthly ? { resetsAt: runsOutAt, ...(span ? { span } : {}) } : { runsOutAt }
+      if (item?.planCode === 'bp_sys_daily_login' || item?.name === '每日登录积分') {
+        daily.used += used
+        daily.limit += limit
+        if (runsOutAt && (!daily.runsOutAt || runsOutAt < daily.runsOutAt)) daily.runsOutAt = runsOutAt
+      } else {
+        windows.push(quotaWindow(item?.name ?? '积分', used, limit, tail))
+      }
+    }
+    for (const row of Array.isArray(group?.active) ? group.active : []) {
+      // 聚合行是明细的合计，不画环；没挂明细时才退化成画它自己
+      const items = row?.isAggregated && Array.isArray(row.subItems) && row.subItems.length > 0 ? row.subItems : [row]
+      for (const item of items) addRow(item)
+    }
+    if (daily.limit > 0) {
+      windows.push(quotaWindow('每日登录积分（滚动 30 天）', daily.used, daily.limit, { runsOutAt: daily.runsOutAt }))
+    }
+  }
+  return windows
 }
 
 /** 从请求体里取 model（拿不到就返回空串；不解析失败就抛） */

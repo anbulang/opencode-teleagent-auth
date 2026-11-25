@@ -211,4 +211,51 @@ describe('登录与刷新账号状态', () => {
     expect(usage.windows[0].balance).toBe(42)
     expect(usage.signIn).toBe('kept')
   })
+
+  it('用量窗口把 groups 折成配额环：月度赠礼、首登礼、合并的签到积分（聚合总盘不画环）', async () => {
+    portalCookie()
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: 200, data: {
+      pointsBalance: 6356.51,
+      groups: [{
+        typeName: '积分福利社',
+        active: [
+          {
+            name: '积分福利社', isAggregated: true, totalQuota: 6700, usedQuota: 343.49,
+            effectiveStart: '2026-11-01 00:00:00', effectiveEnd: '2026-11-30 23:59:59',
+            subItems: [
+              { name: '月度积分赠礼', planCode: 'bp_sys_monthly_basic', totalQuota: 3000, usedQuota: 343.49, effectiveStart: '2026-11-01 00:00:00', effectiveEnd: '2026-11-30 23:59:59' },
+              { name: '每日登录积分', planCode: 'bp_sys_daily_login', totalQuota: 100, usedQuota: 0, effectiveEnd: '2026-12-18 23:59:59' },
+              { name: '每日登录积分', planCode: 'bp_sys_daily_login', totalQuota: 100, usedQuota: 10, effectiveEnd: '2026-12-19 23:59:59' },
+              { name: '首登即赠积分礼', planCode: 'bp_act_newuser', totalQuota: 3000, usedQuota: 0, effectiveStart: '2026-11-19 14:54:53', effectiveEnd: '2027-02-19 14:54:53' },
+            ],
+          },
+        ],
+      }],
+    } }))
+    const hooks = await TeleAgentPlugin()
+    const usage = await hooks.auth.usage(async () => ({ type: 'api', key: 'v1_public_42' }))
+    // 余额窗口在前；余额不挂 runsOutAt（不清零，到期由配额环各自携带）
+    expect(usage.windows[0]).toMatchObject({ name: '积分余额', balance: 6356.51 })
+    expect(Object.hasOwn(usage.windows[0], 'runsOutAt')).toBe(false)
+    // 聚合行（积分福利社总盘）只是合计，不画环：余额之外只有 3 个配额环
+    expect(usage.windows).toHaveLength(4)
+    // 月度赠礼是整月周期盘：挂 resetsAt(+span) 显示「重置于 …」，不挂 runsOutAt
+    expect(usage.windows[1]).toMatchObject({
+      name: '月度积分赠礼', amount: 343.49, limit: 3000, display: '343.49 / 3000',
+      resetsAt: '2026-11-30T15:59:59.000Z', span: 2591999,
+    })
+    expect(Object.hasOwn(usage.windows[1], 'runsOutAt')).toBe(false)
+    expect(usage.windows[1].used).toBeCloseTo((100 * 343.49) / 3000, 8)
+    // 首登礼窗口是月中开的，不是整月周期：到期作废，挂 runsOutAt
+    expect(usage.windows[2]).toMatchObject({
+      name: '首登即赠积分礼', amount: 0, limit: 3000, display: '0 / 3000',
+      runsOutAt: '2027-02-19T06:54:53.000Z',
+    })
+    expect(usage.windows[3]).toMatchObject({
+      name: '每日登录积分（滚动 30 天）', amount: 10, limit: 200,
+      display: '10 / 200', runsOutAt: '2026-12-18T15:59:59.000Z',
+    })
+    expect(usage.windows[3].used).toBeCloseTo(5, 8)
+    expect(usage.signIn).toBe('kept')
+  })
 })
