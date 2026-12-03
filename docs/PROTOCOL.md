@@ -153,6 +153,31 @@ sig = hex(HMAC-SHA256(key, msg))
 不是上游目录的声明——客户端自己的目录把 `chat-pro`/`chat-flash` 标成
 `Input.Image:false`，与实测不符，以实测为准。
 
+### 图片：三种 400 的文案不一样，别混为一谈（2026-12-03 复测）
+
+2026-12-03 用同一账号、同一 `chat-pro` 做了 19 次直连：14 种合法图片形状（`image_url`
+data URL、带 `detail`、多图、`stream`、`stream+tools`、95KB 真实 JPEG、system+20~26 个
+工具 ≈300KB 的请求体、图片在历史/assistant/tool 消息里、带出事那次的
+`x-teleagent-session`）**全部 200**，模型都能正确读出图片。另 5 次「错误内容块」对照
+**全部 400**，文案还是分层的：
+
+| 请求里的内容块 | 上游 400 文案 |
+|---|---|
+| Anthropic 形状 `{type:'image', source:{…}}`（没翻译就发） | `the content type of message with index[0] in the messages must be text or image_url or video_url` |
+| `video_url` | `Invalid content type. video_url is only supported by certain models` |
+| system 用内容块数组 | `content must string or array` |
+| `image/heic` | `Invalid Argument` |
+| **只认 text 的实例** | **`messages.content.type 参数非法，取值范围 ['text']`** |
+
+最后一条就是 2026-11-30 的线上事故：同一会话前后纯文本全部 200，只有带图的两组请求
+（`up_parts.images≈34KB`）在 18 秒里连续 8 次 400，之后再没复现。它来自另一套校验器
+（中文、只列 `text`），不是模型能力、不是 magpie 拼包（`chatImage` 发的就是标准
+`image_url`）、也不是签名（那会是 `40104`）——是上游把这次请求接到了只认 text 的后端/实例。
+
+插件因此按模型表在本地先拦（`lib/content.mjs`）：发给不支持图片的模型直接 400
+（不发上游、不花积分），历史消息里的旧图降级成占位文字；上游仍然拒图时把 400 翻成
+可读提示，并支持插件选项 `images: "drop"` 让图片整体退化成占位文字。
+
 积分倍率（`x0.6` 这类）来自厂商选择器自己的写法。
 
 实现：`lib/models.mjs`。
@@ -297,7 +322,7 @@ $APP_DATA/
 | `402` / `4029` | 积分不足 | 签到领积分 / 换低倍率模型 |
 | `429` / `4290` | 频率过高 | 等一会儿 |
 | `413` | 请求体过大 | 减工具/附件（**不是账号问题**） |
-| `1210` | 内容类型不支持（如图片） | 换 `chat-pro` / `chat-flash` |
+| `1210` | 内容类型不支持（如图片），或请求被接到只认 text 的实例 | 换 `chat-pro` / `chat-flash` 重试；持续出现用 `images: "drop"`（见「图片」小节） |
 
 `40104` 与 `40108` 的区别很重要：前者说明 token 是好的、签名不对；
 后者说明身份本身坏了。两者的处置完全不同，别混着重试。

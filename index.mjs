@@ -15,6 +15,9 @@
  *   5. `auth.checkin` 按下每日签到（幂等，已领就短路）；
  *   6. `tool` 给 agent 一个只读的 `points`（对外是全名 `<插件短名>_points`）；
  *   7. `chat.headers` 补厂商的会话头。
+ *   8. 发请求前削掉上游不认的东西：思考档位（low/high/max）与内容块——
+ *      图片只有 `chat-pro` / `chat-flash` 真的支持，规则见 `lib/effort.mjs`、
+ *      `lib/content.mjs`。
  *
  * ## 为什么不复用 kernel
  *
@@ -26,7 +29,7 @@
  * 上游对自动化流量敏感：两个账号曾因合成探测被封。插件内置并发 2 / 每分钟 20 次 /
  * 401·403 熔断 10 分钟，并且**不做**任何启动自检式的聊天请求。
  */
-import { buildModels, MODELS, TELEAI_BASE_URL, TELEAI_ORIGIN } from './lib/models.mjs'
+import { buildModels, MODELS, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
 import {
   diagnoseCredential,
   listCredentialScopes,
@@ -36,6 +39,7 @@ import {
 } from './lib/credential.mjs'
 import { createSignedFetch } from './lib/sign.mjs'
 import { normalizeUpstreamBody } from './lib/effort.mjs'
+import { normalizeContentBody } from './lib/content.mjs'
 import { createGuard } from './lib/guard.mjs'
 import { checkAppVersion } from './lib/installation.mjs'
 import { resolveApiKey } from './lib/apikey.mjs'
@@ -221,6 +225,28 @@ export default async function TeleAgentPlugin(input = {}) {
               }), { status: 404, headers: { 'Content-Type': 'application/json' } })
             }
 
+            // 内容块：上游只认 text（外加支持视觉的模型上的 image_url）。
+            // 图片发给 chat-flagship / chat-lite / chat-nano 会被 400（1210）挡回，
+            // PDF / 音频这类附件则哪个模型都不收；而宿主（OpenCode 的附件按钮、
+            // Claude Code 经 magpie 网关）并不看模型能力就照发，所以在这里拦。
+            // 规则见 lib/content.mjs：当前这轮报清楚的 400，历史里的降级成占位文字。
+            const content = normalizeContentBody(init?.body, {
+              model: asked,
+              vision: visionOf(asked),
+              images: imageModeOf(input),
+            })
+            if (content.error) {
+              say(`内容块：${content.error.message}`)
+              return jsonResponse(400, {
+                error: { message: content.error.message, type: 'invalid_request_error' },
+              })
+            }
+            if (content.changed) {
+              say(`内容块：${content.images} 张图片归一为 image_url`
+                + (content.omitted > 0 ? `，${content.omitted} 个图片/附件改为占位文字（未发上游）` : ''))
+              init = { ...init, body: content.body }
+            }
+
             // 思考档位：上游只认 low / high / max，且不接受"关闭思考"。
             // 宿主会按它自己的通用理解写 reasoning_effort（实测 Claude Code 经
             // magpie 网关会写 medium），medium 不在上游的三档里 → 整轮 400：
@@ -273,7 +299,7 @@ export default async function TeleAgentPlugin(input = {}) {
               }
               throw error
             }
-            return explainFailure(response)
+            return explainFailure(response, { images: content.images })
           },
         }
       },
@@ -463,6 +489,17 @@ function safePortalAuth(scope) {
   }
 }
 
+/**
+ * 插件选项 `images`：`drop` 时图片换成文字占位（不发上游）。
+ *
+ * 上游对图片的支持并不稳定（2026-11-30 那次 chat-pro 也被拒，见 README「图片与附件」），
+ * 所以留一个显式的退路：至少让这一轮问下去，而不是卡在 400 上。
+ */
+function imageModeOf(input) {
+  const options = input?.magpie?.options ?? input?.magpie?.option ?? {}
+  return options.images === 'drop' ? 'drop' : 'pass'
+}
+
 /** 从请求体里取 model（拿不到就返回空串；不解析失败就抛） */
 function modelOfBody(body) {
   if (typeof body !== 'string' || body.length === 0) return ''
@@ -477,12 +514,16 @@ function modelOfBody(body) {
 /**
  * 把上游的「看起来成功但其实说不清」的响应翻译成 magpie 能处理的形状。
  *
- * 目前只处理两类：
+ * 处理三类：
  *   - `40105 您的请求疑似攻击请求`：网关 apiKey 没带上（本机桌面端版本不受支持）
  *   - `40109 current user is banned`：账号被封，用 `X-Magpie-Sign-In: kept`
  *     明确告诉 magpie「不要把这个当登录失效去刷别的账号」，同时把原话透传。
+ *   - 带图片的 400（`1210` / `messages.content.type 参数非法`）：本地已经按
+ *     模型能力拦过一道（见 `lib/content.mjs`），真走到这里说明上游对某个视觉
+ *     模型的判定和我们记录的不一样。保留原话，补一句能动手的下一步——裸的
+ *     「content.type 参数非法」既没说清原因，也没说该怎么办。
  *
- * 两个错误**都不是**登录失效，所以都报 `kept`：
+ * 前两个错误**都不是**登录失效，所以都报 `kept`：
  *   - `40105` 是本机桌面端版本不受支持，凭据是好的；
  *   - `40109` 封的是**模型调用通道**，桌面端登录态仍然有效（`magpie quota`
  *     照样能读到积分），报 `expired` 会让 magpie 提示「重新登录」，
@@ -490,8 +531,32 @@ function modelOfBody(body) {
  *
  * 真正的凭据过期走 `auth.loader` 抛的 `error.signIn = 'expired'`，不在这条路径上。
  */
-async function explainFailure(response) {
+async function explainFailure(response, { images = 0 } = {}) {
   const status = Number(response?.status ?? 0)
+
+  if (status === 400 && images > 0) {
+    let text = ''
+    try {
+      text = await response.clone().text()
+    } catch {
+      return response
+    }
+    if (!/1210|content\.type|内容类型|multimodal/i.test(text)) return response
+    let json = null
+    try { json = JSON.parse(text) } catch { /* 不是 JSON 就只用正文 */ }
+    const upstream = typeof json?.error?.message === 'string'
+      ? json.error.message
+      : (typeof json?.message === 'string' ? json.message : text.trim().slice(0, 500))
+    return jsonResponse(400, {
+      error: {
+        message: `上游拒绝了这次带图片的请求（${upstream}）。`
+          + 'TeleAgent 的聊天网关目前只接受 text 内容块：可以压缩或换一张图再试；'
+          + '也可以给插件设置 `images: "drop"`，让图片退化成文字占位，至少这一轮能继续。',
+        type: 'invalid_request_error',
+      },
+    })
+  }
+
   if (status !== 401 && status !== 403) return response
 
   let text = ''
@@ -513,6 +578,14 @@ async function explainFailure(response) {
   return new Response(body, { status, statusText: response.statusText, headers })
 }
 
+/** 插件自己造的错误响应（统一 shape，host 会读 `error.message`） */
+function jsonResponse(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
 export const _internal = {
   buildModels,
   MODELS,
@@ -523,4 +596,5 @@ export const _internal = {
   modelOfBody,
   keyForScope,
   scopeOf,
+  visionOf,
 }
