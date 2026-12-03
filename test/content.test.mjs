@@ -288,6 +288,49 @@ describe('上游不认的内容类型', () => {
     expect(JSON.parse(out.body).messages[0].content[0].text).toContain('已省略')
   })
 
+  it('Anthropic 的 PDF 块（type=document + application/pdf）按附件拦下，不当图片', () => {
+    const raw = bodyOf([{
+      role: 'user',
+      content: [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } }],
+    }])
+    const out = normalizeContentBody(raw, { model: 'chat-pro', vision: true })
+    expect(out.error?.code).toBe('unsupported_content')
+    expect(out.error.parts).toEqual(['document'])
+    expect(out.images).toBe(0)
+    expect(out.body).toBe(raw)
+  })
+
+  it('历史里的 Anthropic PDF 块降级成占位文字（不会当图片发出去）', () => {
+    const raw = bodyOf([
+      { role: 'user', content: [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } }] },
+      { role: 'assistant', content: '看过了' },
+      { role: 'user', content: '继续' },
+    ])
+    const out = normalizeContentBody(raw, { model: 'chat-pro', vision: true })
+    expect(out.error).toBeNull()
+    expect(out.omitted).toBe(1)
+    const content = JSON.parse(out.body).messages[0].content
+    expect(content[0].type).toBe('text')
+    expect(JSON.stringify(content)).not.toContain('image_url')
+  })
+
+  it('声明 image/* 的 document 块仍然当图片（媒体类型说了算）', () => {
+    const raw = bodyOf([{
+      role: 'user',
+      content: [{ type: 'document', source: { type: 'base64', media_type: 'image/png', data: 'AAA' } }],
+    }])
+    const out = normalizeContentBody(raw, { model: 'chat-pro', vision: true })
+    expect(JSON.parse(out.body).messages[0].content[0])
+      .toEqual({ type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } })
+  })
+
+  it('file_data 本身是 data:image/… 时，没有 media 字段也认', () => {
+    const raw = bodyOf([{ role: 'user', content: [{ type: 'file', file_data: 'data:image/png;base64,AAA' }] }])
+    const out = normalizeContentBody(raw, { model: 'chat-pro', vision: true })
+    expect(JSON.parse(out.body).messages[0].content[0])
+      .toEqual({ type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } })
+  })
+
   it('认不出来的图片块 → unreadable_content（而不是含糊的 400）', () => {
     const raw = bodyOf([{ role: 'user', content: [{ type: 'image' }] }])
     const out = normalizeContentBody(raw, { model: 'chat-pro', vision: true })

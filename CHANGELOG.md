@@ -36,6 +36,9 @@ system+26 个工具 ≈330KB、历史/assistant/tool 消息、原会话头）**�
 
 - 图片归一成上游认的 `{type:'image_url', image_url:{url}}`，兼容 Anthropic
   `image.source.base64`、Responses `input_image`、AI SDK `file` 块等写法；
+- **媒体类型说了算**：显式声明非图片媒体类型的块（如 Anthropic 的
+  `{type:'document', source:{media_type:'application/pdf'}}`）按附件拦下/省略，
+  不会被猜成 `image/png` 混过去；
 - 当前这轮（最后一条 user）里有发不出去的图片 / 附件 → **本地 400**，不发上游、
   不消耗积分，错误信息直接点名该换 `chat-pro` / `chat-flash`；
 - 历史消息里的图片 / 附件（例如在 `chat-pro` 里看过图后切到 `chat-flagship`）→
@@ -47,7 +50,7 @@ system+26 个工具 ≈330KB、历史/assistant/tool 消息、原会话头）**�
 
 ### 测试
 
-新增 `test/content.test.mjs`（31 条）：文本请求不改字节、四种图片写法归一、
+新增 `test/content.test.mjs`（35 条）：文本请求不改字节、四种图片写法归一、
 不支持视觉的模型本地 400（并断言一个请求都没发出）、历史降级、PDF / 无法识别的
 图片块、loader 接线与「拦截发生在读凭据之前」。
 
