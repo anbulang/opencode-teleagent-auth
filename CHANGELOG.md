@@ -3,6 +3,57 @@
 本仓库与 npm 包同名，都是 `opencode-teleagent-auth`（magpie / OpenCode 的 TeleAgent 供应商插件）；
 不依赖、也不包含 DeepSeek Harness 的插件。
 
+## 未发布
+
+修一类发图片必然失败的 400：
+
+```
+API Error: 400 TeleAgent: messages.content.type 参数非法，取值范围 ['text']
+(HTTP 400, 1210)
+```
+
+### 根因
+
+上游对 `messages[].content` 只认 `text` / `image_url`（另有 `video_url`），而图片还是
+**按模型**的：只有 `chat-pro` / `chat-flash` 声明支持，`chat-flagship` / `chat-lite` /
+`chat-nano` 只认 text。宿主不看模型能力就发（OpenCode 附件按钮、Claude Code 经 magpie
+网关），于是整轮 400，且错误信息既没说原因也没说该换哪个模型。
+
+**2026-11-30 那次线上事故不是模型能力问题。** `usage.jsonl` 对得上：`chat-pro` +
+`up_parts.images≈34KB`，18 秒内 8 次 400，同一会话前后的纯文本全 200；magpie 的
+`chatImage` 发的就是标准 `image_url`。2026-12-03 用同一账号/模型/桌面端版本做了 19 次
+直连复测：14 种合法图片形状（data URL、detail、多图、stream、stream+tools、95KB JPEG、
+system+26 个工具 ≈330KB、历史/assistant/tool 消息、原会话头）**全部 200**；另 5 次错误
+内容块对照**全部 400**，文案还各不相同（`must be text or image_url or video_url`、
+`video_url is only supported…`、`content must string or array`、HEIC 的 `Invalid Argument`）。只有中文
+「取值范围 ['text']」来自另一套校验器——即上游把那次请求接到了**只认 text 的实例/后端**，
+不是拼包、不是签名（签名错会是 `40104`）。复盘表在 `docs/PROTOCOL.md`。
+
+### 修法
+
+和思考档位（0.1.2）同一个位置：`auth.loader` 的 `fetch`，发出去之前。规则在
+`lib/content.mjs`：
+
+- 图片归一成上游认的 `{type:'image_url', image_url:{url}}`，兼容 Anthropic
+  `image.source.base64`、Responses `input_image`、AI SDK `file` 块等写法；
+- **媒体类型说了算**：显式声明非图片媒体类型的块（如 Anthropic 的
+  `{type:'document', source:{media_type:'application/pdf'}}`）按附件拦下/省略，
+  不会被猜成 `image/png` 混过去；
+- 当前这轮（最后一条 user）里有发不出去的图片 / 附件 → **本地 400**，不发上游、
+  不消耗积分，错误信息直接点名该换 `chat-pro` / `chat-flash`；
+- 历史消息里的图片 / 附件（例如在 `chat-pro` 里看过图后切到 `chat-flagship`）→
+  换成占位文字，避免整段对话被一张旧图卡死；
+- 上游仍然回带图片的 400（判定变了）时，保留原话并补一句可执行的下一步；
+- 新增插件选项 `images: "drop"`：图片（当前这轮和历史）整体换成占位文字再发，
+  用于上游把请求接到 text-only 实例的场合；默认 `pass`，不悄悄丢图；
+- 纯文本请求**一个字节都不改**（不做 parse→stringify 往返，缓存不受影响）。
+
+### 测试
+
+新增 `test/content.test.mjs`（35 条）：文本请求不改字节、四种图片写法归一、
+不支持视觉的模型本地 400（并断言一个请求都没发出）、历史降级、PDF / 无法识别的
+图片块、loader 接线与「拦截发生在读凭据之前」。
+
 ## 0.2.0 — 2026-11-09
 
 - 新增 Windows 支持：用同一系统用户的 DPAPI 解锁 `Local State` 密钥，再解密 Electron
