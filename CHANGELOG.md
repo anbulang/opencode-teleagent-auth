@@ -3,7 +3,7 @@
 本仓库与 npm 包同名，都是 `opencode-teleagent-auth`（magpie / OpenCode 的 TeleAgent 供应商插件）；
 不依赖、也不包含 DeepSeek Harness 的插件。
 
-## 未发布
+## 0.2.1 — 2026-12-03
 
 修一类发图片必然失败的 400：
 
