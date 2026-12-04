@@ -211,4 +211,76 @@ describe('登录与刷新账号状态', () => {
     expect(usage.windows[0].balance).toBe(42)
     expect(usage.signIn).toBe('kept')
   })
+
+  // ---- 自定义安装路径（不依赖环境变量）----
+
+  it('自动检测不到时先问安装位置，填对路径后登录成功并把路径存进账号', async () => {
+    signIn()
+    // 桌面端实际装在 custom 目录；环境变量故意指到不存在的默认位置
+    const custom = path.join(home, 'custom-install')
+    fs.mkdirSync(custom)
+    installVersion('2.7.1')
+    fs.renameSync(path.join(home, 'app.asar'), path.join(custom, 'app.asar'))
+    process.env.TELEAGENT_APP_PATH = path.join(home, 'missing')
+
+    const method = (await TeleAgentPlugin()).auth.methods[0]
+    const prompts = method.prompts
+    expect(prompts[0].key).toBe('appChoice')
+    expect(prompts[0].options.some((o) => o.value === 'custom')).toBe(true)
+    const pathPrompt = prompts.find((p) => p.key === 'appPath')
+    expect(pathPrompt.when).toEqual({ key: 'appChoice', value: 'custom', op: 'eq' })
+
+    const result = await method.authorize({ appChoice: 'custom', appPath: custom, scope: 'v1_public_42' })
+    expect(result.type).toBe('success')
+    expect(result.metadata.appPath).toBe(custom)
+    expect(result.metadata.scope).toBe('v1_public_42')
+  })
+
+  it('填错路径时报错并给出可执行的提示', async () => {
+    signIn()
+    installVersion('2.7.1')
+    const method = (await TeleAgentPlugin()).auth.methods[0]
+    const result = await method.authorize({ appChoice: 'custom', appPath: path.join(home, 'bogus'), scope: 'v1_public_42' })
+    expect(result.type).toBe('failed')
+    expect(result.error).toContain('2.7.1')
+  })
+
+  it('账号里存了路径后，模型请求与积分都不再依赖环境变量', async () => {
+    signIn()
+    const custom = path.join(home, 'custom-install')
+    fs.mkdirSync(custom)
+    installVersion('2.7.1')
+    fs.renameSync(path.join(home, 'app.asar'), path.join(custom, 'app.asar'))
+    // 登录时存下路径
+    const method = (await TeleAgentPlugin()).auth.methods[0]
+    const authorized = await method.authorize({ appChoice: 'custom', appPath: custom, scope: 'v1_public_42' })
+    expect(authorized.type).toBe('success')
+
+    // 之后把环境变量彻底摘掉——保存的账号仍能发请求
+    delete process.env.TELEAGENT_APP_PATH
+    const auth = { key: authorized.key, metadata: authorized.metadata }
+    const hooks = await TeleAgentPlugin()
+    const opts = await hooks.auth.loader(async () => auth)
+    let sent = false
+    globalThis.fetch = async () => { sent = true; return new Response('{"ok":true}') }
+    const response = await opts.fetch('https://agent.teleai.com.cn/superCowork/sapi/api/v1/chat/completions', {
+      method: 'POST', body: JSON.stringify({ model: 'chat-flash', messages: [] }),
+    })
+    expect(response.status).toBe(200)
+    expect(sent).toBe(true)
+
+    // 积分钩子也用同一个路径查版本（cookie 缺失仍返回 signIn kept，而不是版本错误）
+    const usage = await hooks.auth.usage(async () => auth)
+    expect(usage.signIn).toBe('kept')
+    expect(usage.error).not.toContain('TELEAGENT_APP_PATH')
+  })
+
+  it('装了但版本过低时仍直接提示升级，不额外问安装路径', async () => {
+    signIn()
+    installVersion('2.7.0')
+    const method = (await TeleAgentPlugin()).auth.methods[0]
+    expect(method.prompts[0].key).toBe('scope')
+    expect(method.prompts[0].options[0].label).toContain('2.7.1')
+  })
+
 })
