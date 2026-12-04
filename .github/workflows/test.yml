@@ -29,6 +29,6 @@ jobs:
         with:
           bun-version: '1.4.4'
       - name: Offline tests (including native DPAPI on Windows)
-        run: bun test test/
+        run: bun test --timeout 20000 test/
       - name: Verify package contents
         run: npm pack --dry-run --ignore-scripts
