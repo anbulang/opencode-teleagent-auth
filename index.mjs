@@ -362,6 +362,11 @@ export default async function TeleAgentPlugin(input = {}) {
                 const retry = await send({ ...init, body: stripped.body })
                 if (Number(retry?.status ?? 0) < 400) return retry
                 say(`去掉图片重试仍失败：${retry?.status ?? '无响应'}`)
+                // 重试还是同一个「只认 text」的 400：报第一次的可读错误（和图片有关）
+                if (!await isContentTypeRejection(retry)) {
+                  // 其它错误（429 / 503 / 401…）：交给宿主，别把状态码和 Retry-After 丢掉
+                  return explainFailure(retry, { images: 0 })
+                }
               }
             }
             return explainFailure(response, { images: content.images })

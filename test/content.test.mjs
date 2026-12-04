@@ -566,6 +566,26 @@ describe('loader fetch 的接线', () => {
     }
   })
 
+  it('去图重试遇到限流：把 429 原样交给宿主（不吞成图片 400）', async () => {
+    const stub = await makeSessionFetcher((n) => (n === 1
+      ? new Response(JSON.stringify({
+        error: { message: "messages.content.type 参数非法，取值范围 ['text']" },
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } })
+      : new Response(JSON.stringify({ error: { message: 'rate limited' } }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json', 'Retry-After': '7' },
+      })))
+    try {
+      const raw = bodyOf([{ role: 'user', content: [{ type: 'image', image: PNG }] }])
+      const res = await stub.call(raw, { 'x-teleagent-session': 'ses_429' })
+      expect(stub.sent).toHaveLength(2)
+      expect(res.status).toBe(429)
+      expect(res.headers.get('retry-after')).toBe('7')
+    } finally {
+      stub.restore()
+    }
+  })
+
   it('没有图片的 400 不重试', async () => {
     const stub = await makeSessionFetcher(() => new Response('{"error":{"message":"bad"}}', {
       status: 400,
