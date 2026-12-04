@@ -649,11 +649,15 @@ async function explainFailure(response, { images = 0 } = {}) {
 }
 
 /**
- * 上游「这个实例只认 text」的那类 400（`1210` / `messages.content.type 参数非法`）。
+ * 上游「内容块类型不被接受」的那类 400。
  *
- * 不能只看状态码：400 也可能是别的参数问题，所以还要看正文里的关键词。
+ * 不能只看状态码，也不能只看 `1210`：`1210` 也用于思考档位之类的参数错误
+ * （见 `lib/effort.mjs`），拿它当「图片被拒」会把会话错误地降级成纯文本。
+ * 这里要求正文里出现内容块相关字样，才认为值得去图重试。
  * 只读 `clone()`，不消耗原始响应。
  */
+const CONTENT_PART_REJECTION = /messages?\.content\.type|content[- ]?type|内容类型|multimodal|image_url|input_image|video_url/i
+
 async function isContentTypeRejection(response) {
   if (Number(response?.status ?? 0) !== 400) return false
   let text = ''
@@ -662,7 +666,7 @@ async function isContentTypeRejection(response) {
   } catch {
     return false
   }
-  return /1210|content\.type|内容类型|multimodal/i.test(text)
+  return CONTENT_PART_REJECTION.test(text)
 }
 
 /** 插件自己造的错误响应（统一 shape，host 会读 `error.message`） */

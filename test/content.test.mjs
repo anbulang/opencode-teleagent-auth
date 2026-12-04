@@ -586,6 +586,25 @@ describe('loader fetch 的接线', () => {
     }
   })
 
+  it('1210 但不是内容块错误（如思考档位）：不重试、也不记住会话', async () => {
+    const stub = await makeSessionFetcher(() => new Response(JSON.stringify({
+      error: { message: '该模型始终思考，不支持关闭思考；请使用 low、high 或 max。', code: 1210 },
+    }), { status: 400, headers: { 'Content-Type': 'application/json' } }))
+    try {
+      const raw = bodyOf([{ role: 'user', content: [{ type: 'image', image: PNG }] }])
+      const first = await stub.call(raw, { 'x-teleagent-session': 'ses_reasoning' })
+      expect(first.status).toBe(400)
+      expect(stub.sent).toHaveLength(1)
+
+      // 同一会话再发：没有记住「拒图」，图片照常发（仍然只是一次请求 + 原错误）
+      await stub.call(raw, { 'x-teleagent-session': 'ses_reasoning' })
+      expect(stub.sent).toHaveLength(2)
+      expect(stub.sent[1].body).toContain('image_url')
+    } finally {
+      stub.restore()
+    }
+  })
+
   it('没有图片的 400 不重试', async () => {
     const stub = await makeSessionFetcher(() => new Response('{"error":{"message":"bad"}}', {
       status: 400,
