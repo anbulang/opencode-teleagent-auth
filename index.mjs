@@ -84,6 +84,44 @@ export default async function TeleAgentPlugin(input = {}) {
   /** scope → guard，按账号隔离并发与熔断 */
   const guards = new Map()
 
+  /**
+   * 会话级「上游拒收图片」记忆。
+   *
+   * 老会话每轮都 400、新会话正常，是因为上游按对话粘到了只认 text 的实例上
+   * （见 `docs/PROTOCOL.md` 的图片小节）。记住这类会话一段时间，之后直接走
+   * 纯文本，不再每轮先失败一次；新会话不受影响。
+   */
+  const imageFallbacks = new Map()
+  const IMAGE_FALLBACK_TTL_MS = 30 * 60 * 1000
+  const IMAGE_FALLBACK_LIMIT = 64
+
+  /** 宿主给我们的会话头（`chat.headers` 写的那个），拿不到就返回空串 */
+  function sessionOf(init) {
+    try {
+      return new Headers(init?.headers ?? {}).get('x-teleagent-session') ?? ''
+    } catch {
+      return ''
+    }
+  }
+
+  function imageFallbackFor(session) {
+    const until = imageFallbacks.get(session)
+    if (until === undefined) return false
+    if (until <= Date.now()) {
+      imageFallbacks.delete(session)
+      return false
+    }
+    return true
+  }
+
+  function rememberImageFallback(session) {
+    if (imageFallbacks.size >= IMAGE_FALLBACK_LIMIT) {
+      const oldest = imageFallbacks.keys().next().value
+      if (oldest !== undefined) imageFallbacks.delete(oldest)
+    }
+    imageFallbacks.set(session, Date.now() + IMAGE_FALLBACK_TTL_MS)
+  }
+
   function guardFor(scope) {
     const existing = guards.get(scope)
     if (existing) return existing
@@ -225,15 +263,20 @@ export default async function TeleAgentPlugin(input = {}) {
               }), { status: 404, headers: { 'Content-Type': 'application/json' } })
             }
 
+            // 这段会话之前被上游拒过图：直接走纯文本，不再每轮先失败一次
+            const session = sessionOf(init)
+            const textOnly = session.length > 0 && imageFallbackFor(session)
+            const originalBody = init?.body
+
             // 内容块：上游只认 text（外加支持视觉的模型上的 image_url）。
             // 图片发给 chat-flagship / chat-lite / chat-nano 会被 400（1210）挡回，
             // PDF / 音频这类附件则哪个模型都不收；而宿主（OpenCode 的附件按钮、
             // Claude Code 经 magpie 网关）并不看模型能力就照发，所以在这里拦。
             // 规则见 lib/content.mjs：当前这轮报清楚的 400，历史里的降级成占位文字。
-            const content = normalizeContentBody(init?.body, {
+            const content = normalizeContentBody(originalBody, {
               model: asked,
               vision: visionOf(asked),
-              images: imageModeOf(input),
+              images: textOnly ? 'textOnly' : imageModeOf(input),
             })
             if (content.error) {
               say(`内容块：${content.error.message}`)
@@ -286,18 +329,39 @@ export default async function TeleAgentPlugin(input = {}) {
               guard: guardFor(diagnosis.scope),
               log: verbose() ? say : undefined,
             })
-            let response
-            try {
-              response = await signed(fetchInput, init)
-            } catch (error) {
-              // 熔断/网络问题：交给 magpie 的故障切换（换账号或换模型）
-              if (error?.circuitOpen === true) {
-                const secs = Math.max(1, Math.ceil((error.retryAfterMs ?? 60_000) / 1000))
-                return new Response(JSON.stringify({
-                  error: { message: `${error.message}（约 ${Math.ceil(secs / 60)} 分钟后自动恢复）`, type: 'upstream_unavailable' },
-                }), { status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': String(secs) } })
+            const send = async (nextInit) => {
+              try {
+                return await signed(fetchInput, nextInit)
+              } catch (error) {
+                // 熔断/网络问题：交给 magpie 的故障切换（换账号或换模型）
+                if (error?.circuitOpen === true) {
+                  const secs = Math.max(1, Math.ceil((error.retryAfterMs ?? 60_000) / 1000))
+                  return new Response(JSON.stringify({
+                    error: { message: `${error.message}（约 ${Math.ceil(secs / 60)} 分钟后自动恢复）`, type: 'upstream_unavailable' },
+                  }), { status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': String(secs) } })
+                }
+                throw error
               }
-              throw error
+            }
+
+            let response = await send(init)
+
+            // 上游把请求接到了只认 text 的实例上（老会话常见）：去掉所有非文本
+            // 内容块重试一次，并记住这段会话。只此一次，不会循环重发。
+            if (!textOnly && content.images > 0 && await isContentTypeRejection(response)) {
+              const stripped = normalizeContentBody(originalBody, {
+                model: asked,
+                vision: visionOf(asked),
+                images: 'textOnly',
+              })
+              if (stripped.changed && !stripped.error) {
+                if (session.length > 0) rememberImageFallback(session)
+                say(`上游拒收图片：去掉 ${content.images} 张图片/附件后重试一次`
+                  + (session.length > 0 ? `（会话 ${session}）` : ''))
+                const retry = await send({ ...init, body: stripped.body })
+                if (Number(retry?.status ?? 0) < 400) return retry
+                say(`去掉图片重试仍失败：${retry?.status ?? '无响应'}`)
+              }
             }
             return explainFailure(response, { images: content.images })
           },
@@ -576,6 +640,23 @@ async function explainFailure(response, { images = 0 } = {}) {
   headers.set('x-magpie-sign-in', 'kept')
   const body = status === 204 || status === 205 ? null : text
   return new Response(body, { status, statusText: response.statusText, headers })
+}
+
+/**
+ * 上游「这个实例只认 text」的那类 400（`1210` / `messages.content.type 参数非法`）。
+ *
+ * 不能只看状态码：400 也可能是别的参数问题，所以还要看正文里的关键词。
+ * 只读 `clone()`，不消耗原始响应。
+ */
+async function isContentTypeRejection(response) {
+  if (Number(response?.status ?? 0) !== 400) return false
+  let text = ''
+  try {
+    text = await response.clone().text()
+  } catch {
+    return false
+  }
+  return /1210|content\.type|内容类型|multimodal/i.test(text)
 }
 
 /** 插件自己造的错误响应（统一 shape，host 会读 `error.message`） */
