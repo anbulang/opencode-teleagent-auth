@@ -123,10 +123,13 @@ describe('模型清单不越权声明档位', () => {
     }
   })
 
-  it('目录里的 5 个模型仍然都有 rate', () => {
+  it('目录里的 8 个模型：有倍率的都有 rate，限时免费的没有', () => {
     const models = buildModels()
-    expect(Object.keys(models)).toHaveLength(5)
-    for (const id of MODELS.map((m) => m.id)) expect(models[id].rate).toBeTruthy()
+    expect(Object.keys(models)).toHaveLength(8)
+    for (const id of MODELS.map((m) => m.id)) {
+      if (id === 'xing4.1-preview') expect(models[id].rate).toBeUndefined()
+      else expect(models[id].rate).toBeTruthy()
+    }
   })
 })
 

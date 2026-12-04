@@ -253,8 +253,12 @@ describe('createSignedFetch', () => {
 // ---------------------------------------------------------------- 模型目录
 
 describe('MODELS / buildModels', () => {
-  it('5 个模型，id 与上游一致', () => {
-    expect(MODELS.map((m) => m.id)).toEqual(['chat-pro', 'chat-flagship', 'chat-flash', 'chat-lite', 'chat-nano'])
+  it('8 个模型，id 与桌面端目录一致', () => {
+    expect(MODELS.map((m) => m.id)).toEqual([
+      'chat-pro', 'chat-flagship', 'chat-flash',
+      'xing4.1-preview', 'qwen4-max', 'kimi-k3.1-pro-a',
+      'chat-lite', 'chat-nano',
+    ])
   })
 
   it('上下文与输出上限来自实测目录', () => {
@@ -265,10 +269,20 @@ describe('MODELS / buildModels', () => {
     // 轻量/轻速的输出上限是 16384（桌面端账号配置里的真实值）
     expect(byId['chat-lite'].maxTokens).toBe(16_384)
     expect(byId['chat-nano'].maxTokens).toBe(16_384)
+    // 2026-12 新增的三个模型（桌面端 model-catalog.json 实测值）
+    expect(byId['xing4.1-preview'].contextWindow).toBe(1_024_000)
+    expect(byId['xing4.1-preview'].inputWindow).toBe(896_000)
+    expect(byId['xing4.1-preview'].maxTokens).toBe(128_000)
+    expect(byId['qwen4-max'].contextWindow).toBe(200_000)
+    expect(byId['kimi-k3.1-pro-a'].contextWindow).toBe(200_000)
   })
 
-  it('倍率用厂商写法，且不等于 0（0 会被 magpie 当作「没有倍率」）', () => {
+  it('倍率用厂商写法，且不等于 0（0 会被 magpie 当作「没有倍率」）；限时免费的模型没有倍率', () => {
     for (const m of MODELS) {
+      if (m.id === 'xing4.1-preview') {
+        expect(m.rate).toBeUndefined()
+        continue
+      }
       expect(m.rate).toMatch(/^x\d/)
       expect(Number(m.rate.slice(1))).toBeGreaterThan(0)
     }
@@ -279,20 +293,27 @@ describe('MODELS / buildModels', () => {
     const models = buildModels()
     expect(models['chat-pro'].modalities.input).toContain('image')
     expect(models['chat-flash'].modalities.input).toContain('image')
-    for (const id of ['chat-flagship', 'chat-lite', 'chat-nano']) {
+    for (const id of ['chat-flagship', 'xing4.1-preview', 'qwen4-max', 'kimi-k3.1-pro-a', 'chat-lite', 'chat-nano']) {
       expect(models[id].modalities.input).not.toContain('image')
       expect(models[id].attachment).toBe(false)
     }
   })
 
-  it('每个模型都带 rate / reasoning / tool_call / interleaved', () => {
+  it('每个模型都带 reasoning / tool_call / interleaved；有倍率的模型带 rate', () => {
     const models = buildModels()
     for (const m of Object.values(models)) {
-      expect(m.rate).toBeTruthy()
+      if (m.id !== 'xing4.1-preview') expect(m.rate).toBeTruthy()
+      else expect(m.rate).toBeUndefined()
       expect(m.reasoning).toBe(true)
       expect(m.tool_call).toBe(true)
       expect(m.interleaved.field).toBe('reasoning_content')
     }
+  })
+
+  it('Xing4.1 的输入上限单列，名字不带倍率后缀', () => {
+    const models = buildModels()
+    expect(models['xing4.1-preview'].limit).toEqual({ context: 1_024_000, input: 896_000, output: 128_000 })
+    expect(models['xing4.1-preview'].name).toBe('Xing4.1-Preview')
   })
 
   it('基地址以 /v1 结尾（magpie 会拼 /chat/completions）', () => {
