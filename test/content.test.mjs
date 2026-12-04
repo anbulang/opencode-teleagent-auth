@@ -252,6 +252,22 @@ describe('images=drop：图片退化成文字占位（上游拒图时的退路�
     expect(out.omitted).toBe(1)
   })
 
+  it('textOnly：连 PDF 之类附件也换成占位（上游拒图后的自动降级）', () => {
+    const raw = bodyOf([{
+      role: 'user',
+      content: [
+        { type: 'image', image: PNG },
+        { type: 'file', mediaType: 'application/pdf', data: 'AAA' },
+      ],
+    }])
+    const out = normalizeContentBody(raw, { model: 'chat-pro', vision: true, images: 'textOnly' })
+    expect(out.error).toBeNull()
+    expect(out.omitted).toBe(2)
+    const content = JSON.parse(out.body).messages[0].content
+    expect(content[0].text).toContain('已自动换成文字')
+    expect(content[1].text).toContain('附件已省略')
+  })
+
   it('其它取值按 pass 处理（不会悄悄丢图）', () => {
     const raw = bodyOf([{ role: 'user', content: [{ type: 'image', image: PNG }] }])
     const out = normalizeContentBody(raw, { model: 'chat-pro', vision: true, images: 'yes' })
@@ -402,6 +418,26 @@ describe('loader fetch 的接线', () => {
     try { fs.rmSync(stubbed, { recursive: true, force: true }) } catch { /* ignore */ }
   })
 
+  /** 同一个插件实例（同一份会话记忆）连发多次请求的测试通道 */
+  async function makeSessionFetcher(responder, options = {}) {
+    const h = await TeleAgentPlugin({ magpie: { options }, client: { app: { log() {} } } })
+    const opts = await h.auth.loader(async () => ({ key: 'v1_public_1' }))
+    const sent = []
+    const real = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), body: init?.body })
+      return responder(sent.length, init)
+    }
+    return {
+      sent,
+      call: (bodyText, headers = {}) => opts.fetch(
+        'https://agent.teleai.com.cn/superCowork/sapi/api/v1/chat/completions',
+        { method: 'POST', body: bodyText, headers },
+      ),
+      restore: () => { globalThis.fetch = real },
+    }
+  }
+
   async function attempt(bodyText, options = {}) {
     const h = await TeleAgentPlugin({ magpie: { options }, client: { app: { log() {} } } })
     const opts = await h.auth.loader(async () => ({ key: 'v1_public_1' }))
@@ -457,6 +493,130 @@ describe('loader fetch 的接线', () => {
     expect(content.some((p) => p.type === 'image_url')).toBe(false)
     expect(content[1].type).toBe('text')
     expect(content[1].text).toContain('images=drop')
+  })
+
+  it('老会话被上游拒图：去掉图片重试一次，并记住这段会话', async () => {
+    const stub = await makeSessionFetcher((n) => (n === 1
+      ? new Response(JSON.stringify({
+        error: { message: "messages.content.type 参数非法，取值范围 ['text']", code: 1210 },
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } })
+      : new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })))
+    try {
+      const raw = bodyOf([{ role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image', image: PNG }] }])
+
+      // 第一次：图发出去被拒 → 去图重试
+      const res = await stub.call(raw, { 'x-teleagent-session': 'ses_old' })
+      expect(res.status).toBe(200)
+      expect(stub.sent).toHaveLength(2)
+      expect(stub.sent[1].body).not.toContain('image_url')
+      const second = JSON.parse(stub.sent[1].body)
+      expect(second.messages[0].content[1].text).toContain('已自动换成文字')
+
+      // 同一会话：直接走纯文本，只发一次
+      await stub.call(raw, { 'x-teleagent-session': 'ses_old' })
+      expect(stub.sent).toHaveLength(3)
+      expect(stub.sent[2].body).not.toContain('image_url')
+
+      // 新会话：图片照常发
+      await stub.call(raw, { 'x-teleagent-session': 'ses_new' })
+      expect(stub.sent).toHaveLength(4)
+      expect(stub.sent[3].body).toContain('image_url')
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('去图重试保留已削过的思考档位（不会把 medium 带回上游）', async () => {
+    const stub = await makeSessionFetcher((n) => (n === 1
+      ? new Response(JSON.stringify({
+        error: { message: "messages.content.type 参数非法，取值范围 ['text']", code: 1210 },
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } })
+      : new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })))
+    try {
+      const raw = JSON.stringify({
+        model: 'chat-pro',
+        reasoning_effort: 'medium',
+        messages: [{ role: 'user', content: [{ type: 'image', image: PNG }] }],
+      })
+      const res = await stub.call(raw, { 'x-teleagent-session': 'ses_effort' })
+      expect(res.status).toBe(200)
+      expect(stub.sent).toHaveLength(2)
+      // 第一次：medium → high；第二次（去图）也必须还是 high
+      expect(JSON.parse(stub.sent[0].body).reasoning_effort).toBe('high')
+      expect(JSON.parse(stub.sent[1].body).reasoning_effort).toBe('high')
+      expect(stub.sent[1].body).not.toContain('image_url')
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('去图重试也失败时，报第一次的可读错误（不循环）', async () => {
+    const stub = await makeSessionFetcher(() => new Response(JSON.stringify({
+      error: { message: "messages.content.type 参数非法，取值范围 ['text']" },
+    }), { status: 400, headers: { 'Content-Type': 'application/json' } }))
+    try {
+      const raw = bodyOf([{ role: 'user', content: [{ type: 'image', image: PNG }] }])
+      const res = await stub.call(raw, { 'x-teleagent-session': 'ses_retry_fails' })
+      expect(stub.sent).toHaveLength(2)
+      expect(res.status).toBe(400)
+      const json = await res.json()
+      expect(json.error.message).toContain('上游拒绝了这次带图片的请求')
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('去图重试遇到限流：把 429 原样交给宿主（不吞成图片 400）', async () => {
+    const stub = await makeSessionFetcher((n) => (n === 1
+      ? new Response(JSON.stringify({
+        error: { message: "messages.content.type 参数非法，取值范围 ['text']" },
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } })
+      : new Response(JSON.stringify({ error: { message: 'rate limited' } }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json', 'Retry-After': '7' },
+      })))
+    try {
+      const raw = bodyOf([{ role: 'user', content: [{ type: 'image', image: PNG }] }])
+      const res = await stub.call(raw, { 'x-teleagent-session': 'ses_429' })
+      expect(stub.sent).toHaveLength(2)
+      expect(res.status).toBe(429)
+      expect(res.headers.get('retry-after')).toBe('7')
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('1210 但不是内容块错误（如思考档位）：不重试、也不记住会话', async () => {
+    const stub = await makeSessionFetcher(() => new Response(JSON.stringify({
+      error: { message: '该模型始终思考，不支持关闭思考；请使用 low、high 或 max。', code: 1210 },
+    }), { status: 400, headers: { 'Content-Type': 'application/json' } }))
+    try {
+      const raw = bodyOf([{ role: 'user', content: [{ type: 'image', image: PNG }] }])
+      const first = await stub.call(raw, { 'x-teleagent-session': 'ses_reasoning' })
+      expect(first.status).toBe(400)
+      expect(stub.sent).toHaveLength(1)
+
+      // 同一会话再发：没有记住「拒图」，图片照常发（仍然只是一次请求 + 原错误）
+      await stub.call(raw, { 'x-teleagent-session': 'ses_reasoning' })
+      expect(stub.sent).toHaveLength(2)
+      expect(stub.sent[1].body).toContain('image_url')
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('没有图片的 400 不重试', async () => {
+    const stub = await makeSessionFetcher(() => new Response('{"error":{"message":"bad"}}', {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    try {
+      const res = await stub.call(bodyOf([{ role: 'user', content: '你好' }]), { 'x-teleagent-session': 'ses_text' })
+      expect(stub.sent).toHaveLength(1)
+      expect(res.status).toBe(400)
+    } finally {
+      stub.restore()
+    }
   })
 
   it('纯文本请求的字节不变（不做无谓的 parse→stringify）', async () => {
