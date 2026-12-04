@@ -266,14 +266,13 @@ export default async function TeleAgentPlugin(input = {}) {
             // 这段会话之前被上游拒过图：直接走纯文本，不再每轮先失败一次
             const session = sessionOf(init)
             const textOnly = session.length > 0 && imageFallbackFor(session)
-            const originalBody = init?.body
 
             // 内容块：上游只认 text（外加支持视觉的模型上的 image_url）。
             // 图片发给 chat-flagship / chat-lite / chat-nano 会被 400（1210）挡回，
             // PDF / 音频这类附件则哪个模型都不收；而宿主（OpenCode 的附件按钮、
             // Claude Code 经 magpie 网关）并不看模型能力就照发，所以在这里拦。
             // 规则见 lib/content.mjs：当前这轮报清楚的 400，历史里的降级成占位文字。
-            const content = normalizeContentBody(originalBody, {
+            const content = normalizeContentBody(init?.body, {
               model: asked,
               vision: visionOf(asked),
               images: textOnly ? 'textOnly' : imageModeOf(input),
@@ -349,7 +348,9 @@ export default async function TeleAgentPlugin(input = {}) {
             // 上游把请求接到了只认 text 的实例上（老会话常见）：去掉所有非文本
             // 内容块重试一次，并记住这段会话。只此一次，不会循环重发。
             if (!textOnly && content.images > 0 && await isContentTypeRejection(response)) {
-              const stripped = normalizeContentBody(originalBody, {
+              // 从**已经发出去的那份 body**（思考档位等都已削过）去图重试，
+              // 不能回头用原始 body：那会把 medium / 关闭思考之类原样带回去，重试还是 400
+              const stripped = normalizeContentBody(init?.body, {
                 model: asked,
                 vision: visionOf(asked),
                 images: 'textOnly',

@@ -526,6 +526,30 @@ describe('loader fetch 的接线', () => {
     }
   })
 
+  it('去图重试保留已削过的思考档位（不会把 medium 带回上游）', async () => {
+    const stub = await makeSessionFetcher((n) => (n === 1
+      ? new Response(JSON.stringify({
+        error: { message: "messages.content.type 参数非法，取值范围 ['text']", code: 1210 },
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } })
+      : new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })))
+    try {
+      const raw = JSON.stringify({
+        model: 'chat-pro',
+        reasoning_effort: 'medium',
+        messages: [{ role: 'user', content: [{ type: 'image', image: PNG }] }],
+      })
+      const res = await stub.call(raw, { 'x-teleagent-session': 'ses_effort' })
+      expect(res.status).toBe(200)
+      expect(stub.sent).toHaveLength(2)
+      // 第一次：medium → high；第二次（去图）也必须还是 high
+      expect(JSON.parse(stub.sent[0].body).reasoning_effort).toBe('high')
+      expect(JSON.parse(stub.sent[1].body).reasoning_effort).toBe('high')
+      expect(stub.sent[1].body).not.toContain('image_url')
+    } finally {
+      stub.restore()
+    }
+  })
+
   it('去图重试也失败时，报第一次的可读错误（不循环）', async () => {
     const stub = await makeSessionFetcher(() => new Response(JSON.stringify({
       error: { message: "messages.content.type 参数非法，取值范围 ['text']" },
