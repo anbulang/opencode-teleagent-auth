@@ -195,19 +195,55 @@ export default async function TeleAgentPlugin(input = {}) {
         // 因此 authorize 也必须在提交时重新解析「自动检测」。
         get prompts() {
           const options = buildScopeOptions()
-          return [{
-            type: 'select',
-            key: 'scope',
-            message: '选择要接入的 TeleAgent 账号（本机所有已登录账号）',
-            options,
-          }]
+          const auto = checkAppVersion()
+          // 只有在**装在哪都找不到**（版本读不到）时才问安装路径；
+          // 找到了但版本太低应照旧提示升级——那不是路径问题，问路径只会误导。
+          if (auto.code !== 'app_version_unknown') {
+            return [{
+              type: 'select',
+              key: 'scope',
+              message: '选择要接入的 TeleAgent 账号（本机所有已登录账号）',
+              options,
+            }]
+          }
+          return [
+            {
+              type: 'select',
+              key: 'appChoice',
+              message: `自动检测不到 TeleAgent 桌面端（${auto.error}）。安装位置在哪？`,
+              options: [
+                { label: '手动指定安装路径（填写 TeleAgent.exe / 安装目录 / resources / app.asar）', value: 'custom' },
+                { label: '仍按自动检测继续（需要设置 TELEAGENT_APP_PATH，可能失败）', value: 'auto' },
+              ],
+            },
+            {
+              type: 'text',
+              key: 'appPath',
+              message: 'TeleAgent 安装路径',
+              placeholder: '例如 S:\\apps\\llm\\app\\teleagent',
+              when: { key: 'appChoice', value: 'custom', op: 'eq' },
+            },
+            {
+              type: 'select',
+              key: 'scope',
+              message: '选择要接入的 TeleAgent 账号（本机所有已登录账号）',
+              // 安装路径还没选定时，账号列表只给一个占位（凭据列表与版本检查无关，
+              // 但要等 appPath 选定后才在 authorize 里真正读取）。
+              options: auto.error
+                ? [{ label: '手动指定了路径后自动检测账号', value: '__current__' }]
+                : options,
+            },
+          ]
         },
         /**
          * 登记一个账号。这里只保存 scope，不保存 token：
          * token 会过期、会被重新登录替换，复制进 plugin-auth.json 只会变旧。
          */
         async authorize(inputs) {
-          const { error } = checkAppVersion()
+          const chosen = typeof inputs?.appPath === 'string' ? inputs.appPath.trim() : ''
+          const appChoice = typeof inputs?.appChoice === 'string' ? inputs.appChoice : ''
+          const appPath = appChoice === 'custom' && chosen ? chosen : undefined
+          const { error } = appPath ? checkAppVersion({ appPath }) : checkAppVersion()
           if (error) return { type: 'failed', error }
 
           const selected = typeof inputs?.scope === 'string' ? inputs.scope : ''
@@ -233,6 +269,8 @@ export default async function TeleAgentPlugin(input = {}) {
               email: typeof diagnosis.accountName === 'string' && diagnosis.accountName ? diagnosis.accountName : undefined,
               accountName: diagnosis.accountName ?? null,
               scope: diagnosis.scope,
+              // 自定义安装路径随账号保存，后续请求/积分/签到不再依赖环境变量
+              ...(appPath ? { appPath } : {}),
               expiresAt: diagnosis.expiresAt ?? null,
               daysLeft: diagnosis.daysLeft ?? null,
             },
@@ -246,6 +284,7 @@ export default async function TeleAgentPlugin(input = {}) {
         const scope = scopeOf(auth)
         let resolved
         let resolvedVersion
+        let resolvedAppPath
         return {
           baseURL: TELEAI_BASE_URL,
           // magpie 会按 @ai-sdk/openai-compatible 的规则发
@@ -301,7 +340,7 @@ export default async function TeleAgentPlugin(input = {}) {
               init = { ...init, body: effort.body }
             }
 
-            const installation = checkAppVersion()
+            const installation = checkAppVersionFor(auth)
             if (installation.error) {
               throw Object.assign(new Error(installation.error), { code: installation.code })
             }
@@ -310,10 +349,15 @@ export default async function TeleAgentPlugin(input = {}) {
             const diagnosis = readAuth(scope)
             const device = readDeviceMeta()
             const appVersion = installation.version
-            if (resolvedVersion !== appVersion) {
+            if (resolvedVersion !== appVersion || resolvedAppPath !== appPathOf(auth)) {
               const opts = input?.magpie?.options ?? input?.magpie?.option ?? {}
-              resolved = resolveApiKey({ explicit: typeof opts.apiKey === 'string' ? opts.apiKey : undefined })
+              const appPath = appPathOf(auth)
+              resolved = resolveApiKey({
+                explicit: typeof opts.apiKey === 'string' ? opts.apiKey : undefined,
+                ...(appPath ? { appPath } : {}),
+              })
               resolvedVersion = appVersion
+              resolvedAppPath = appPath
               say(`loader：scope=${scope || '<default>'} apiKey=${resolved.source}`)
             }
             const signed = createSignedFetch({
@@ -380,10 +424,9 @@ export default async function TeleAgentPlugin(input = {}) {
        * 也避免一次成功的积分查询清除模型侧真正的登录失效标记。
        */
       async usage(getAuth) {
-        const { error } = checkAppVersion()
-        if (error) return { signIn: 'kept', error, windows: [] }
-
         const auth = await getAuth()
+        const { error } = checkAppVersionFor(auth)
+        if (error) return { signIn: 'kept', error, windows: [] }
         const scope = scopeOf(auth)
         const portal = safePortalAuth(scope)
         if (!portal) {
@@ -419,10 +462,10 @@ export default async function TeleAgentPlugin(input = {}) {
 
       /** 每日签到（幂等；已领返回 done，不重复领取） */
       async checkin(getAuth) {
-        const { error } = checkAppVersion()
+        const auth = await getAuth()
+        const { error } = checkAppVersionFor(auth)
         if (error) return { outcome: 'failed', message: error }
 
-        const auth = await getAuth()
         const scope = scopeOf(auth)
         const portal = safePortalAuth(scope)
         if (!portal) return { outcome: 'failed', message: '读不到积分凭据（cookie）：在 TeleAgent 桌面端登录一次' }
@@ -542,6 +585,18 @@ function buildScopeOptions() {
 function shortRemedy(state) {
   const text = REMEDIES[state] ?? ''
   return text.split('：')[0].split('，')[0].slice(0, 24)
+}
+
+/** 账号里保存的自定义安装路径（登录向导写入 metadata.appPath） */
+function appPathOf(auth) {
+  const value = auth?.metadata?.appPath
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+/** 用账号保存的路径检查桌面端版本；没存过就退回默认的自动发现 */
+function checkAppVersionFor(auth) {
+  const appPath = appPathOf(auth)
+  return appPath ? checkAppVersion({ appPath }) : checkAppVersion()
 }
 
 /** 当前账号的 scope（工具调用没有账号上下文时用） */

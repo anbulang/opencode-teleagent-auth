@@ -184,9 +184,11 @@ describe('登录方式', () => {
 
   it('有一个账号选择提问（多账号时让用户选）', async () => {
     const h = await hooks()
-    const prompt = h.auth.methods[0].prompts[0]
+    // 没装桌面端时先问安装路径；装了就直接是账号选择。两种情况下都要能找到账号选择。
+    const prompts = h.auth.methods[0].prompts
+    const prompt = prompts.find((p) => p.key === 'scope')
+    expect(prompt).toBeTruthy()
     expect(prompt.type).toBe('select')
-    expect(prompt.key).toBe('scope')
     expect(Array.isArray(prompt.options)).toBe(true)
     expect(prompt.options.length).toBeGreaterThan(0)
   })
