@@ -3,6 +3,51 @@
 本仓库与 npm 包同名，都是 `opencode-teleagent-auth`（magpie / OpenCode 的 TeleAgent 供应商插件）；
 不依赖、也不包含 DeepSeek Harness 的插件。
 
+## 未发布
+
+兼容 TeleAgent 桌面端 3.x 的两个硬伤。两个问题都已在 Windows + 3.1.1 + magpie 0.1.5792 上复现并验证。
+
+### 1. 积分 / 签到：cookie 读不到时回退登录 JWT
+
+桌面端运行时 `Partitions/owner%3A<scope>/Network/Cookies` 被**独占**打开
+（Windows 错误 32；`fs.copyFileSync` / `readFileSync` / `FileShare.ReadWrite` /
+`robocopy /B` / `esentutl` 全部失败，Restart Manager 查到占用者就是 TeleAgent 进程），
+所以 `readPortalAuth()` 恒返回 `null`，`usage` / `checkin` 报「缺少该账号的积分 cookie」——
+**这是假报错**，凭据本身是好的。
+
+- `lib/portal.mjs` 新增 `portalAuthFromToken(userId, token)`；
+- `index.mjs` 的 `safePortalAuth` 变成「cookie 优先 → `null` 时回退登录 JWT」；
+  凭据仍然每次现读现解密，不新增任何持久化；
+- portal 与聊天同域，`X-Token` 本来就接受登录 JWT（与上游 PR #5 同一结论）。
+
+实测（桌面端运行中）：`/points/detail` 200（余额 9067.92）、
+`/companyStore/v2/checkDayTask` 200（今日已签、可领 100、「免费版」）。
+
+### 2. 模型表：改为读桌面端自己的目录
+
+原来 5 个模型硬编码在 `lib/models.mjs`，而 3.1.1 的选择器目录已经是 6 个
+（新增 `xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a`，下架 `chat-lite` / `chat-nano`）。
+
+- `readClientModelTable()` 读 `<data>/users/<scope>/model-catalog.json`（顺序、显示名、倍率）
+  + `<config>/users/<scope>/TeleAgent.jsonc`（`provider.NewApi.models` 的 limits）；
+- `loadModelTable()`：客户端目录优先，读不到回退内置 5 个，`config` 钩子的日志会说明用的哪份；
+- 只露出账号配置里真实声明的模型（目录里有但配置里没有的不列，避免选到调不了的）；
+- `tele-safety-answer` 这类内部模型不外露；
+- 客户端没有倍率的模型（限时免费）不再显示成 `名字 · undefined`。
+
+### 3. 顺带
+
+- **loader 的模型白名单改用生效表**：原来 `index.mjs` 的 fetch 拿内置 `MODELS` 判未知 id，
+  新模型即使出现在 `config` 里也会被判 404（`TeleAgent 没有模型 xing4.1-preview`）。
+  现在用 `activeModels()`（`config` 没跑或当时没读到客户端文件时懒加载一次，30 秒内不重试）；
+- **并发上限 2 → 3**：`userCenter.max_concurrent_tasks` 实测为 3（免费版），
+  插件卡在 2 只是少用一个名额。`index.mjs` 的 `auth.maxConcurrency` 与
+  `lib/guard.mjs` 的 `maxConcurrent` 同步改；每分钟 20 次与熔断不动；
+- cookie 域名白名单放宽到 `*.teleai.com.cn`（3.x 可能写到父域，issue #7 / #10）；
+- `ownerDir` 与 cookie 分区名不一致时，用 `current-owner.json` 的 `userId`
+  补 `v1_public_<userId>` 分区（issue #8）；
+- 新增 `test/compat.test.mjs` 9 条回归；`bun test test/` 286 pass / 1 skip / 0 fail。
+
 ## 0.2.2 — 2026-12-04
 
 修「老会话一直 400、新会话正常」：

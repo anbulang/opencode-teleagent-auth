@@ -147,17 +147,32 @@ describe('登录与刷新账号状态', () => {
     expect(sentHeaders.get('Authorization')).toBe('Bearer fixture-updated-key')
   })
 
-  it('登录后刷新积分：缺少 cookie 不要求重新登录，模型请求仍可签名发出', async () => {
+  it('登录后刷新积分：缺少 cookie 时回退登录 JWT，不要求重新登录', async () => {
     signIn()
     const hooks = await TeleAgentPlugin({ magpie: { options: { apiKey: 'fixture-gateway-key' } } })
     const result = await hooks.auth.methods[0].authorize({ scope: 'v1_public_42' })
     expect(result.type).toBe('success')
     // Magpie 的 api 登录保存 key + metadata，随后 tab 刷新通过 usage 查询积分。
     const getAuth = async () => ({ type: 'api', key: result.key, metadata: result.metadata })
+    // 桌面端运行时 cookie 库被独占（Windows 错误 32）：portal 必须改用登录 JWT
+    const seen = []
+    globalThis.fetch = async (url, init) => {
+      const u = String(url)
+      const headers = new Headers(init?.headers)
+      seen.push({ url: u, token: headers.get('X-Token'), userId: headers.get('userId') })
+      if (u.includes('/points/detail')) return new Response(JSON.stringify({ code: 200, data: { pointsBalance: 123.5 } }))
+      if (u.includes('/companyStore/userCenter')) return new Response(JSON.stringify({ code: 200, data: { plan_display_name: '免费版' } }))
+      throw new Error(`unexpected request ${u}`)
+    }
     const usage = await hooks.auth.usage(getAuth)
-    expect(usage.windows).toEqual([])
-    expect(usage.error).toContain('积分')
     expect(usage.signIn).toBe('kept')
+    expect(usage.error).toBeUndefined()
+    expect(usage.plan).toBe('免费版')
+    expect(usage.windows[0].balance).toBe(123.5)
+    // X-Token 必须是这个账号自己的登录 JWT，userId 头来自账号目录名
+    expect(seen.length).toBe(2)
+    expect(seen[0].token).toContain('fixture-signature')
+    expect(seen[0].userId).toBe('42')
     const opts = await hooks.auth.loader(getAuth)
     let requests = 0
     globalThis.fetch = async () => {
