@@ -138,16 +138,29 @@ sig = hex(HMAC-SHA256(key, msg))
 
 ### 模型目录
 
-来自账号配置 `~/.config/TeleAgent/users/<scope>/TeleAgent.jsonc` 的
-`provider.NewApi.models`（客户端真正在用的那份）：
+**本仓库不再取写死的表**，运行时读客户端自己的两份文件（`lib/models.mjs` 的
+`readClientModelTable()`）：
 
-| modelID | 名称 | context | output | 图片 |
-|---|---|---|---|---|
-| `chat-pro` | 智能 | 400000 | 65536 | ✅ 实测 |
-| `chat-flagship` | 旗舰 | 400000 | 65536 | ❌ 400/1210 |
-| `chat-flash` | 极速 | 400000 | 65536 | ✅ 实测 |
-| `chat-lite` | 轻量 | 100000 | **16384** | ❌ 200 但内容无关 |
-| `chat-nano` | 轻速 | 100000 | **16384** | ❌ 400 "not a multimodal model" |
+- `<data>/users/<scope>/model-catalog.json` → 分组、显示名、顺序、`creditMultiplier`、
+  `isDefault`（这份是渲染层选择器的数据源，带版本哈希）
+- `<config>/users/<scope>/TeleAgent.jsonc` 的 `provider.NewApi.models` → `limit.context/input/output`
+
+两份都没有时回退内置表。3.1.1 的实际内容（2026-12-06 实测）：
+
+| modelID | 名称 | 上下文 | 输出 | 倍率 | 图片 |
+|---|---|---|---|---|---|
+| `chat-pro` | 智能 | 1000000 | 65536 | x0.6 | ✅ 实测 |
+| `chat-flagship` | 旗舰 | 1000000 | 65536 | x1.0 | ❌ 400/1210 |
+| `chat-flash` | 极速 | 1000000 | 65536 | x0.2 | ✅ 实测 |
+| `xing4.1-preview` | Xing4.1-Preview | 1024000（输入 896000） | 128000 | 限时免费 | 未实测 |
+| `qwen4-max` | Qwen4-Max | 200000 | 65536 | x2.1 | 未实测 |
+| `kimi-k3.1-pro-a` | Kimi K3.1 Pro | 200000 | 65536 | x4.3 | 未实测 |
+
+- `chat-lite` / `chat-nano` 仍在账号配置里，但已从选择器目录下架（`chat-lite` 200 但内容无关、
+  `chat-nano` 400 "not a multimodal model"）；
+- `tele-safety-answer` 是内部模型，插件不暴露；
+- **上限冲突**：`model-catalog.json` 里 pro/flagship/flash 写 400000，而 `TeleAgent.jsonc` 写
+  1000000。以账号配置为准（桌面端自己发请求时用的是它），catalog 更像展示用的旧值。
 
 图片能力是实测结论（同一张「蓝色三角形 + 文字 42」逐个试），
 不是上游目录的声明——客户端自己的目录把 `chat-pro`/`chat-flash` 标成
@@ -235,6 +248,31 @@ $APP_DATA/Partitions/owner%3A<scope>/Cookies
 依据：[Electron 43.1.0 网络路径](https://github.com/electron/electron/blob/v43.1.0/shell/browser/net/network_context_service.cc)、
 [Chromium cookie 域名哈希](https://chromium.googlesource.com/chromium/src/+/main/net/extras/sqlite/sqlite_persistent_cookie_store.cc)。
 
+### 桌面端运行时 cookie 库读不到（Windows，3.x 实测）
+
+`Partitions/owner%3A<scope>/Network/Cookies` 被桌面端以**独占**方式打开，共享位为空：
+
+```
+[IO.File]::Open(Cookies, Open, Read, ReadWrite)  → "正由另一进程使用"
+CreateFileW(GENERIC_READ, share=7|3|1|0)         → 全部 ERROR_SHARING_VIOLATION (32)
+fs.copyFileSync / fs.readFileSync                → EBUSY
+robocopy /B、esentutl /y                          → 同样 32
+Restart Manager (RmGetList)                      → pid=<TeleAgent>
+```
+
+所以 `readPortalAuth()` 在桌面端开着时恒返回 `null`。**这不等于没登录**：
+portal 与聊天同域，`X-Token` 接受登录 JWT。0.2.3 起 `safePortalAuth` 是
+「cookie 优先 → 失败回退 `portalAuthFromToken(userId, JWT)`」，
+凭据仍然每次现读现解密，不落盘。实测三个接口都 200（与上游 PR #5 一致）。
+
+### 域名与分区名的两个 3.x 变化
+
+- **域名**：3.x 可能把 cookie 写到父域，白名单按后缀 `*.teleai.com.cn` 判定
+  （只认 `agent.teleai.com.cn` 会漏）；
+- **分区名**：3.1.0 起 `current-owner.ownerDir` 可能是不透明值（`m5_xxx_<opaque>`），
+  Chromium 分区仍是 `owner%3Av1_public_<userId>`。`partitionScopes()` 会用
+  `current-owner.json` 的 `userId` 补一条候选，`userId` 请求头也取这个值。
+
 ### 用到的接口
 
 | 路径 | 用途 |
@@ -305,7 +343,7 @@ $APP_DATA/
 
 | 机制 | 值 | 位置 |
 |---|---|---|
-| 并发上限 | 2 | `lib/guard.mjs` `maxConcurrent` |
+| 并发上限 | 3（= 桌面端 `userCenter.max_concurrent_tasks`，实测免费版 3） | `lib/guard.mjs` `maxConcurrent` |
 | 每分钟上限 | 20 | `maxPerMinute` |
 | 连续认证失败熔断 | 3 次 401/403 → 停 10 分钟 | `failureThreshold` / `cooldownMs` |
 | 启动自检聊天请求 | **不发** | 全项目无此代码路径 |

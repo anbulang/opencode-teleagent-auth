@@ -11,7 +11,7 @@
 <h1 align="center">opencode-teleagent-auth</h1>
 
 <p align="center">
-  把本机登录的 <b>TeleAgent</b>（天翼 AI 星辰超级智能体桌面端）的 5 个模型接进 <b>magpie</b>（OpenCode）。
+  把本机登录的 <b>TeleAgent</b>（天翼 AI 星辰超级智能体桌面端）的模型接进 <b>magpie</b>（OpenCode），模型表跟着客户端走。
   <br>
   复用桌面端已有登录态，<b>不需要注册新账号、不需要 API key</b>。
 </p>
@@ -30,24 +30,40 @@
 - **积分与签到**：`magpie quota` 看余额与套餐；每日签到幂等，失败不影响模型
 - **只读工具 `points`**：agent 能自己回答「我还有多少积分」，不花积分、不发模型请求
 - **多账号**：本机多个登录态映射成多个账号，并发与熔断按账号隔离
-- **防突发**：并发 2 / 每分钟 20 次 / 连续 3 次 401·403 熔断 10 分钟
+- **防突发**：并发 3（与桌面端 `max_concurrent_tasks` 一致）/ 每分钟 20 次 / 连续 3 次 401·403 熔断 10 分钟
 - **隐私**：不写请求日志、不上报账号信息，出站只有 `agent.teleai.com.cn`
 
 ## 模型
 
+模型表**不再写死**：运行时读桌面端自己的两份文件，客户端加模型/改上限/改倍率时 magpie 自动跟上。
+
+| 来源 | 内容 |
+|---|---|
+| `<data>/users/<scope>/model-catalog.json` | 分组、显示名、顺序、积分倍率、`isDefault` |
+| `<config>/users/<scope>/TeleAgent.jsonc` 的 `provider.NewApi.models` | `limit.context` / `input` / `output` |
+
+读不到这两份文件（没装桌面端/旧版本）时回退到内置表 `chat-pro` / `chat-flagship` /
+`chat-flash` / `chat-lite` / `chat-nano`。桌面端 3.1.1 实际给出的表：
+
 | modelID | 名称 | 上下文 | 输出 | 图片 | 积分倍率 |
 |---|---|---|---|---|---|
-| `chat-pro` | 智能 | 400K | 65536 | ✅ | x0.6 |
-| `chat-flagship` | 旗舰 | 400K | 65536 | ❌ | x1.0 |
-| `chat-flash` | 极速 | 400K | 65536 | ✅ | x0.2 |
-| `chat-lite` | 轻量 | 100K | 16384 | ❌ | x0.5 |
-| `chat-nano` | 轻速 | 100K | 16384 | ❌ | x0.1 |
+| `chat-pro` | 智能 | 1M | 65536 | ✅ | x0.6 |
+| `chat-flagship` | 旗舰 | 1M | 65536 | ❌ | x1.0 |
+| `chat-flash` | 极速 | 1M | 65536 | ✅ | x0.2 |
+| `xing4.1-preview` | Xing4.1-Preview | 1M（输入 896K） | 128000 | ❌ | 限时免费 |
+| `qwen4-max` | Qwen4-Max | 200K | 65536 | ❌ | x2.1 |
+| `kimi-k3.1-pro-a` | Kimi K3.1 Pro | 200K | 65536 | ❌ | x4.3 |
+
+`chat-lite` / `chat-nano` 已从 3.x 的选择器目录下架（账号配置里还留着，老会话仍可用），
+`tele-safety-answer` 是内部模型，两者都不在 magpie 的列表里。
 
 在 magpie 里显示为 `智能 · x0.6`，倍率来自 TeleAgent 自己的模型目录。倍率是积分消耗倍率，
-**不是折扣**；输出上限前三个是 65536，`chat-lite` / `chat-nano` 是 16384。
+**不是折扣**。
 
 图片支持是实测结论，不是上游目录的声明：`chat-lite` 会给 200 但答非所问，`chat-nano` 报
 `is not a multimodal model`，`chat-flagship` 报 `1210`，所以都按「不支持」声明。
+新模型（`xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a`）尚未逐个实测图片能力，
+先按「不支持」处理。
 
 ## 前置条件
 

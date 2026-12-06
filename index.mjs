@@ -26,10 +26,10 @@
  *
  * ## 安全边界（重要）
  *
- * 上游对自动化流量敏感：两个账号曾因合成探测被封。插件内置并发 2 / 每分钟 20 次 /
+ * 上游对自动化流量敏感：两个账号曾因合成探测被封。插件内置并发 3（与桌面端一致）/ 每分钟 20 次 /
  * 401·403 熔断 10 分钟，并且**不做**任何启动自检式的聊天请求。
  */
-import { buildModels, MODELS, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
+import { buildModels, loadModelTable, MODELS, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
 import {
   diagnoseCredential,
   listCredentialScopes,
@@ -45,6 +45,9 @@ import { checkAppVersion } from './lib/installation.mjs'
 import { resolveApiKey } from './lib/apikey.mjs'
 import {
   readPortalAuth,
+  portalAuthFromToken,
+  userIdFromScope,
+  userIdFromOwner,
   fetchPoints,
   fetchDailyStatus,
   claimDaily,
@@ -52,6 +55,29 @@ import {
 } from './lib/portal.mjs'
 
 export const PROVIDER = 'teleagent'
+
+/**
+ * `config` 钩子算出来的模型表，`provider.models` 复用它补倍率。
+ * 没走过 `config`（例如只调单个钩子的测试）时就是内置表。
+ */
+let modelTable = { models: MODELS, source: 'builtin' }
+/** 上一次尝试读客户端目录的时间（内置表时每 30 秒最多重试一次） */
+let modelTableCheckedAt = 0
+
+/**
+ * 当前生效的模型表。
+ *
+ * `config` 钩子会先算一份；没走到 `config`（或当时没读到客户端文件）时在这里补一次，
+ * 免得 loader 的模型白名单永远停留在内置表。读不到就 30 秒内不再重试，避免每个请求都摸磁盘。
+ */
+function activeModels() {
+  if (modelTable.source !== 'builtin') return modelTable.models
+  if (Date.now() - modelTableCheckedAt < 30_000) return modelTable.models
+  modelTableCheckedAt = Date.now()
+  const loaded = loadModelTable()
+  if (loaded.source === 'client') modelTable = loaded
+  return modelTable.models
+}
 
 /**
  * 账号在 magpie 里的 key。
@@ -167,12 +193,21 @@ export default async function TeleAgentPlugin(input = {}) {
     // ------------------------------------------------------------ 供应商与模型
     config: async (cfg) => {
       cfg.provider ??= {}
+      // 模型表按桌面端自己的目录生成（新增/下架模型时 magpie 自动跟上）；
+      // 读不到客户端文件才回退到内置表。
+      modelTable = loadModelTable()
+      modelTableCheckedAt = Date.now()
+      if (modelTable.source === 'builtin') {
+        say('模型表：使用内置表（未读到桌面端模型目录）')
+      } else {
+        say(`模型表：来自桌面端目录，共 ${modelTable.models.length} 个模型`)
+      }
       // 用 ??= ：不覆盖用户在 magpie 里对 teleagent 的配置
       cfg.provider[PROVIDER] ??= {
         name: 'TeleAgent',
         npm: '@ai-sdk/openai-compatible', // chat completions
         api: TELEAI_BASE_URL,
-        models: buildModels(),
+        models: buildModels(modelTable.models),
       }
       // 默认模型（magpie 会用它给新 agent 一个初始值）
       cfg.provider[PROVIDER].options ??= {}
@@ -182,7 +217,9 @@ export default async function TeleAgentPlugin(input = {}) {
     auth: {
       provider: PROVIDER,
       icon: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwMDVhY2MiLz48cGF0aCBkPSJNMjAgNDJWMjJsMjQgMjBWMjIiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSI1IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIGZpbGw9Im5vbmUiLz48L3N2Zz4=',
-      maxConcurrency: 2,
+      // 与桌面端一致：`userCenter.max_concurrent_tasks` 实测为 3（免费版）。
+      // 上游按这个数排队，插件卡在 2 只是白白少用一个名额；每分钟 20 次与熔断保持不变。
+      maxConcurrency: 3,
 
       methods: [{
         type: 'api',
@@ -257,9 +294,12 @@ export default async function TeleAgentPlugin(input = {}) {
             // magpie 允许 agent 传任意 model 字符串，上游对未知 id 会静默回落到
             // 默认模型（实测：请求 chat-flash，回的却是另一个厂商的模型）。
             const asked = modelOfBody(init?.body)
-            if (asked && !MODELS.some((m) => m.id === asked)) {
+            // 白名单用**当前生效的模型表**（可能来自桌面端目录），不是内置表：
+            // 3.x 新增的模型只有客户端目录里才有。
+            const known = activeModels()
+            if (asked && !known.some((m) => m.id === asked)) {
               return new Response(JSON.stringify({
-                error: { message: `TeleAgent 没有模型 ${asked}（可用：${MODELS.map((m) => m.id).join(' / ')}）`, type: 'invalid_request_error' },
+                error: { message: `TeleAgent 没有模型 ${asked}（可用：${known.map((m) => m.id).join(' / ')}）`, type: 'invalid_request_error' },
               }), { status: 404, headers: { 'Content-Type': 'application/json' } })
             }
 
@@ -390,7 +430,7 @@ export default async function TeleAgentPlugin(input = {}) {
           return {
             plan: undefined,
             signIn: 'kept',
-            error: '积分暂不可用：缺少该账号的积分 cookie，请在 TeleAgent 桌面端切到该账号并打开积分页面',
+            error: '积分暂不可用：拿不到该账号的积分凭据，请在 TeleAgent 桌面端登录后重试',
             windows: [],
           }
         }
@@ -425,7 +465,7 @@ export default async function TeleAgentPlugin(input = {}) {
         const auth = await getAuth()
         const scope = scopeOf(auth)
         const portal = safePortalAuth(scope)
-        if (!portal) return { outcome: 'failed', message: '读不到积分凭据（cookie）：在 TeleAgent 桌面端登录一次' }
+        if (!portal) return { outcome: 'failed', message: '拿不到积分凭据（cookie 与登录 JWT 都失败）：在 TeleAgent 桌面端登录一次' }
         try {
           // 先读状态：今天已经签过就报 done（不是 failed），**不碰领取接口**
           const before = await fetchDailyStatus(portal)
@@ -454,9 +494,10 @@ export default async function TeleAgentPlugin(input = {}) {
       id: PROVIDER,
       async models(provider) {
         const out = {}
+        const table = activeModels()
         for (const [id, model] of Object.entries(provider.models)) {
-          const known = MODELS.find((m) => m.id === id)
-          out[id] = known ? { ...model, rate: known.rate } : model
+          const known = table.find((m) => m.id === id)
+          out[id] = known?.rate ? { ...model, rate: known.rate } : model
         }
         return out
       },
@@ -489,7 +530,7 @@ export default async function TeleAgentPlugin(input = {}) {
 
           const scope = currentAccountScope()
           const portal = safePortalAuth(scope)
-          if (!portal) return { ok: false, error: '读不到积分凭据（cookie）：在 TeleAgent 桌面端登录一次' }
+          if (!portal) return { ok: false, error: '拿不到积分凭据（cookie 与登录 JWT 都失败）：在 TeleAgent 桌面端登录一次' }
           const [points, daily, center] = await Promise.all([
             fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
             fetchDailyStatus(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
@@ -550,10 +591,23 @@ function currentAccountScope() {
   return d.ok ? d.scope : ''
 }
 
-/** 读 portal 凭据（永不抛） */
+/**
+ * 读 portal 凭据（永不抛）。
+ *
+ * 优先 cookie（历史路径，行为不变）；读不到时回退到**登录 JWT**：
+ * 桌面端运行期间 `Network/Cookies` 被独占（issue #4 / #18 / #5），
+ * cookie 拿不到并不代表没登录，而 portal 与聊天同域、同样接受 `X-Token`。
+ */
 function safePortalAuth(scope) {
   try {
-    return readPortalAuth(undefined, scope || undefined)
+    const fromCookie = readPortalAuth(undefined, scope || undefined)
+    if (fromCookie) return fromCookie
+  } catch { /* 读 cookie 失败就回退 */ }
+  try {
+    const diagnosis = diagnoseCredential(undefined, scope ? { scope } : {})
+    if (!diagnosis.ok) return null
+    const userId = userIdFromScope(diagnosis.scope) || userIdFromOwner()
+    return portalAuthFromToken(userId, diagnosis.token)
   } catch {
     return null
   }

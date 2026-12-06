@@ -303,15 +303,15 @@ describe('MODELS / buildModels', () => {
 // ---------------------------------------------------------------- guard
 
 describe('createGuard', () => {
-  it('默认数字就是账号存活参数（并发 2 / 每分钟 20 / 熔断 10 分钟）', () => {
+  it('默认数字就是账号存活参数（并发 3 / 每分钟 20 / 熔断 10 分钟）', () => {
     const guard = createGuard({})
-    expect(guard.config.maxConcurrent).toBe(2)
+    expect(guard.config.maxConcurrent).toBe(3)
     expect(guard.config.maxPerMinute).toBe(20)
     expect(guard.config.cooldownMs).toBe(10 * 60 * 1000)
     expect(DEFAULT_GUARD.failureThreshold).toBe(3)
   })
 
-  it('并发上限：第 3 个请求要排队', async () => {
+  it('并发上限：第 4 个请求要排队（上限 3，与桌面端一致）', async () => {
     let running = 0
     let peak = 0
     const guard = createGuard({ maxPerMinute: 0 })
@@ -321,8 +321,11 @@ describe('createGuard', () => {
       await new Promise((r) => setTimeout(r, 10))
       running--
     }
-    await Promise.all([guard.withSlot(task), guard.withSlot(task), guard.withSlot(task)])
-    expect(peak).toBeLessThanOrEqual(2)
+    await Promise.all([
+      guard.withSlot(task), guard.withSlot(task),
+      guard.withSlot(task), guard.withSlot(task),
+    ])
+    expect(peak).toBeLessThanOrEqual(3)
   })
 
   it('连续 3 次 401 → 熔断；冷却期间 check() 抛 GuardBlockedError', () => {
@@ -362,7 +365,7 @@ describe('createGuard', () => {
   it('snapshot 给出可读状态', () => {
     const guard = createGuard({})
     const snap = guard.snapshot()
-    expect(snap.maxConcurrent).toBe(2)
+    expect(snap.maxConcurrent).toBe(3)
     expect(snap.maxPerMinute).toBe(20)
     expect(snap.open).toBe(false)
   })
