@@ -11,7 +11,7 @@
 <h1 align="center">opencode-teleagent-auth</h1>
 
 <p align="center">
-  把本机登录的 <b>TeleAgent</b>（天翼 AI 星辰超级智能体桌面端）的 5 个模型接进 <b>magpie</b>（OpenCode）。
+  把本机登录的 <b>TeleAgent</b>（天翼 AI 星辰超级智能体桌面端）的模型接进 <b>magpie</b>（OpenCode），模型表跟着客户端走。
   <br>
   复用桌面端已有登录态，<b>不需要注册新账号、不需要 API key</b>。
 </p>
@@ -30,24 +30,82 @@
 - **积分与签到**：`magpie quota` 看余额与套餐；每日签到幂等，失败不影响模型
 - **只读工具 `points`**：agent 能自己回答「我还有多少积分」，不花积分、不发模型请求
 - **多账号**：本机多个登录态映射成多个账号，并发与熔断按账号隔离
-- **防突发**：并发 2 / 每分钟 20 次 / 连续 3 次 401·403 熔断 10 分钟
+- **防突发**：并发 3（与桌面端 `max_concurrent_tasks` 一致）/ 每分钟 20 次 / 连续 3 次 401·403 熔断 10 分钟
 - **隐私**：不写请求日志、不上报账号信息，出站只有 `agent.teleai.com.cn`
 
 ## 模型
 
+模型表**不再写死**：运行时读桌面端自己的两份文件，客户端加模型/改上限/改倍率时 magpie 自动跟上。
+
+| 来源 | 内容 |
+|---|---|
+| `<data>/users/<scope>/model-catalog.json` | 分组、显示名、顺序、积分倍率、`isDefault` |
+| `<config>/users/<scope>/TeleAgent.jsonc` 的 `provider.NewApi.models` | `limit.context` / `input` / `output` |
+
+读不到这两份文件（没装桌面端/旧版本）时回退到内置表 `chat-pro` / `chat-flagship` /
+`chat-flash` / `chat-lite` / `chat-nano`。桌面端 3.1.1 实际给出的表：
+
 | modelID | 名称 | 上下文 | 输出 | 图片 | 积分倍率 |
 |---|---|---|---|---|---|
-| `chat-pro` | 智能 | 400K | 65536 | ✅ | x0.6 |
-| `chat-flagship` | 旗舰 | 400K | 65536 | ❌ | x1.0 |
-| `chat-flash` | 极速 | 400K | 65536 | ✅ | x0.2 |
-| `chat-lite` | 轻量 | 100K | 16384 | ❌ | x0.5 |
-| `chat-nano` | 轻速 | 100K | 16384 | ❌ | x0.1 |
+| `chat-pro` | 智能 | 1M | 65536 | ✅ | x0.6 |
+| `chat-flagship` | 旗舰 | 1M | 65536 | ❌ | x1.0 |
+| `chat-flash` | 极速 | 1M | 65536 | ✅ | x0.2 |
+| `xing4.1-preview` | Xing4.1-Preview | 1M（输入 896K） | 128000 | ❌ | 限时免费 |
+| `qwen4-max` | Qwen4-Max | 200K | 65536 | ❌ | x2.1 |
+| `kimi-k3.1-pro-a` | Kimi K3.1 Pro | 200K | 65536 | ❌ | x4.3 |
+
+`chat-lite` / `chat-nano` 已从 3.x 的选择器目录下架（账号配置里还留着，老会话仍可用），
+`tele-safety-answer` 是内部模型，两者都不在 magpie 的列表里。
 
 在 magpie 里显示为 `智能 · x0.6`，倍率来自 TeleAgent 自己的模型目录。倍率是积分消耗倍率，
-**不是折扣**；输出上限前三个是 65536，`chat-lite` / `chat-nano` 是 16384。
+**不是折扣**。
 
 图片支持是实测结论，不是上游目录的声明：`chat-lite` 会给 200 但答非所问，`chat-nano` 报
 `is not a multimodal model`，`chat-flagship` 报 `1210`，所以都按「不支持」声明。
+新模型（`xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a`）尚未逐个实测图片能力，
+先按「不支持」处理。
+
+## 自动续期
+
+TeleAgent 的 token 只有 **7 天**，但有一个续期端点：
+
+```
+POST /superCowork/sapi/cowork/auth/token-refresh     （空 body，不签名，只带设备头）
+→ data.{accessToken, expiresIn=604799}
+```
+
+插件把它接进 magpie 的 `auth.refresh` 钩子（`refreshLead` = 当天前 24 小时）：
+
+- 当前登录的账号会由 magpie 自动续期，**不用管**；续期后旧 token 仍然可用，不会把桌面端顶掉；
+- 续期**绑服务端会话**：账号被切走/退出后会话就没了（`40115 session not found`），这时只能靠缓存撑到 7 天。
+
+### 想让「不常用」的账号也能自动续
+
+用登录方式里的 **「浏览器登录（给该账号单独建会话）」**：插件会开一个临时窗口让你登录，
+它从 cookie 里取回凭据。这样建出来的是**独立会话**，不受桌面端切号影响，之后同样会
+被 magpie 自动续期。一个账号登录一次即可，不必再切来切去。
+
+浏览器被安全软件拦住时，用 **「手动粘贴 token」**：浏览器 F12 → Application → Cookies
+里的 `operationToken`（或 `x-token`）粘进来。
+
+## 凭据缓存
+
+桌面端**只保留当前账号**的凭据：切换账号（或退出登录）时会删掉旧账号的
+`app-auth/token.json`，并清空它 cookie 分区里的 `operationToken`。
+为了让 magpie 里保存的旧账号还能签到/查积分，插件在凭据**还读得到**的时候留一份：
+
+```
+~/.local/share/magpie/teleagent/teleagent-credentials.json
+```
+
+- `TELEAGENT_DATA` 自定义数据目录时，缓存跟着数据目录走；`TELEAGENT_CACHE` 可直接指定目录
+- **不落明文**：JWT 存的是桌面端自己写的密文信封（Windows = DPAPI + AES-GCM，
+  macOS = safeStorage），cookie 存的是 `encrypted_value` 原始密文 + 域名 + 过期时间
+- 凭据来源按 **现读 cookie → 缓存 cookie → 登录 JWT** 依次尝试，任一成功即用
+- cookie 是 7 天有效的持久 cookie；JWT 有效期约 30 天，过期后仍需回桌面端登录
+
+**升级提醒**：缓存从装上本版本起生效。在此之前已经被切走的账号没有缓存，
+需要在桌面端**重新登录它一次**才会被记录下来。
 
 ## 前置条件
 

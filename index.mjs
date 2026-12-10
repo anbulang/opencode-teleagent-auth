@@ -26,14 +26,15 @@
  *
  * ## 安全边界（重要）
  *
- * 上游对自动化流量敏感：两个账号曾因合成探测被封。插件内置并发 2 / 每分钟 20 次 /
+ * 上游对自动化流量敏感：两个账号曾因合成探测被封。插件内置并发 3（与桌面端一致）/ 每分钟 20 次 /
  * 401·403 熔断 10 分钟，并且**不做**任何启动自检式的聊天请求。
  */
-import { buildModels, MODELS, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
+import { buildModels, loadModelTable, MODELS, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
 import {
   diagnoseCredential,
   listCredentialScopes,
   readDeviceMeta,
+  parseClaims,
   REMEDIES,
   CredentialState,
 } from './lib/credential.mjs'
@@ -42,9 +43,14 @@ import { normalizeUpstreamBody } from './lib/effort.mjs'
 import { normalizeContentBody } from './lib/content.mjs'
 import { createGuard } from './lib/guard.mjs'
 import { checkAppVersion } from './lib/installation.mjs'
+import { refreshAccessToken } from './lib/refresh.mjs'
+import { startBrowserLogin } from './lib/browser-login.mjs'
 import { resolveApiKey } from './lib/apikey.mjs'
 import {
   readPortalAuth,
+  portalAuthFromToken,
+  userIdFromScope,
+  userIdFromOwner,
   fetchPoints,
   fetchDailyStatus,
   claimDaily,
@@ -52,6 +58,29 @@ import {
 } from './lib/portal.mjs'
 
 export const PROVIDER = 'teleagent'
+
+/**
+ * `config` 钩子算出来的模型表，`provider.models` 复用它补倍率。
+ * 没走过 `config`（例如只调单个钩子的测试）时就是内置表。
+ */
+let modelTable = { models: MODELS, source: 'builtin' }
+/** 上一次尝试读客户端目录的时间（内置表时每 30 秒最多重试一次） */
+let modelTableCheckedAt = 0
+
+/**
+ * 当前生效的模型表。
+ *
+ * `config` 钩子会先算一份；没走到 `config`（或当时没读到客户端文件）时在这里补一次，
+ * 免得 loader 的模型白名单永远停留在内置表。读不到就 30 秒内不再重试，避免每个请求都摸磁盘。
+ */
+function activeModels() {
+  if (modelTable.source !== 'builtin') return modelTable.models
+  if (Date.now() - modelTableCheckedAt < 30_000) return modelTable.models
+  modelTableCheckedAt = Date.now()
+  const loaded = loadModelTable()
+  if (loaded.source === 'client') modelTable = loaded
+  return modelTable.models
+}
 
 /**
  * 账号在 magpie 里的 key。
@@ -64,11 +93,43 @@ function keyForScope(scope) {
   return `${scope}`
 }
 
-/** 从保存的账号 key 里取出 scope */
+/**
+ * 把「浏览器登录 / 手动粘贴」拿到的 JWT 变成 magpie 的账号形态。
+ *
+ * 这类账号不在桌面端的数据目录里（没有 `token.json`），凭据由 magpie 保存的
+ * `access` 提供；`refresh` 前缀标记来源，方便排查。
+ */
+function accountResultFromToken(token, source) {
+  const claims = parseClaims(token)
+  const userId = String(claims.userId ?? claims.accountId ?? '')
+  if (!/^\d+$/.test(userId)) throw new Error('token 里没有 userId，可能不是 TeleAgent 的登录 token')
+  const expiresAt = typeof claims.exp === 'number' ? claims.exp * 1000 : Date.now() + 6 * 86_400_000
+  if (expiresAt < Date.now()) throw new Error('这个 token 已经过期了，请重新登录')
+  const scope = `v1_public_${userId}`
+  return {
+    type: 'success',
+    access: token,
+    refresh: `${source}:${scope}`,
+    expires: expiresAt,
+    scope,
+    accountId: String(claims.accountId ?? userId),
+    metadata: {
+      email: claims.accountName,
+      accountName: claims.accountName ?? null,
+      scope,
+      expiresAt,
+      daysLeft: Math.floor((expiresAt - Date.now()) / 86_400_000),
+      source,
+    },
+  }
+}
+
+/** 从保存的账号里取出 scope（兼容旧的 `key` 与新的 `scope`） */
 function scopeOf(auth) {
-  const key = typeof auth?.key === 'string' ? auth.key : ''
-  if (key.length === 0) return ''
-  return key
+  for (const value of [auth?.scope, auth?.key]) {
+    if (typeof value === 'string' && value.length > 0) return value
+  }
+  return ''
 }
 
 export default async function TeleAgentPlugin(input = {}) {
@@ -83,6 +144,45 @@ export default async function TeleAgentPlugin(input = {}) {
 
   /** scope → guard，按账号隔离并发与熔断 */
   const guards = new Map()
+
+  /** 已经尝试过「升级成可续期形态」的账号（一次就够） */
+  const migrated = new Set()
+
+  /**
+   * 旧账号是 `{type:"api", key: scope}`，magpie 不会给它排续期。
+   * 第一次读到可用凭据时顺手改成 oauth 形态（带 access/refresh/expires），
+   * 之后就由 `auth.refresh` 接管。失败也不影响使用，只是不自动续期。
+   */
+  async function ensureRefreshable(auth, diagnosis) {
+    if (!auth || auth.type === 'oauth') return
+    const set = input?.client?.auth?.set
+    if (typeof set !== 'function') return
+    const scope = scopeOf(auth)
+    if (!scope || !diagnosis?.ok || migrated.has(scope)) return
+    migrated.add(scope)
+    try {
+      await set({
+        path: { id: PROVIDER },
+        body: {
+          type: 'oauth',
+          access: diagnosis.token,
+          refresh: `desktop:${scope}`,
+          expires: diagnosis.expiresAt ?? Date.now() + 6 * 24 * 3600 * 1000,
+          scope,
+          accountId: String(diagnosis.accountId ?? scope),
+          metadata: {
+            ...(auth.metadata ?? {}),
+            scope,
+            expiresAt: diagnosis.expiresAt ?? null,
+            daysLeft: diagnosis.daysLeft ?? null,
+          },
+        },
+      })
+      say(`账号 ${scope} 已升级为可续期形态`)
+    } catch (error) {
+      say(`账号 ${scope} 升级失败（不影响使用）：${error?.message ?? error}`)
+    }
+  }
 
   /**
    * 会话级「上游拒收图片」记忆。
@@ -141,38 +241,53 @@ export default async function TeleAgentPlugin(input = {}) {
    * 每次请求都读一遍（只 stat + 钥匙串解密，约 10ms），这样「在桌面端重新
    * 登录后不用重启 magpie」成立。
    */
-  function readAuth(scope) {
+  function readAuth(scope, accessToken) {
     const diagnosis = diagnoseCredential(undefined, scope ? { scope } : {})
-    if (!diagnosis.ok) {
-      const error = new Error(`TeleAgent 凭据不可用：${diagnosis.detail}${diagnosis.remedy ? `；${diagnosis.remedy}` : ''}`)
-      error.code = diagnosis.state
-      // 登录类失败告诉 magpie「这个账号需要重新登录」，它会打标并停止往这里发请求
-      if ([
-        CredentialState.EXPIRED,
-        CredentialState.TOKEN_FILE_MISSING,
-        CredentialState.NOT_SIGNED_IN,
-        CredentialState.KEYCHAIN_MISSING,
-        CredentialState.KEYCHAIN_DENIED,
-        CredentialState.DECRYPT_FAILED,
-        CredentialState.TOKEN_MALFORMED,
-      ].includes(diagnosis.state)) {
-        error.signIn = 'expired'
-      }
-      throw error
+    if (diagnosis.ok) return diagnosis
+
+    // 调用方带来了 magpie 续期后的 access：桌面端那边可能已经没凭据了，
+    // 但这个 token 仍然有效（续期只在有会话时成功，见 lib/refresh.mjs）。
+    const access = typeof accessToken === 'string' ? accessToken.trim() : ''
+    if (access !== '') {
+      return { ok: true, token: access, scope: scope || '', fromAccess: true, claims: {}, detail: '使用 magpie 续期的 token' }
     }
-    return diagnosis
+
+    const error = new Error(`TeleAgent 凭据不可用：${diagnosis.detail}${diagnosis.remedy ? `；${diagnosis.remedy}` : ''}`)
+    error.code = diagnosis.state
+    // 登录类失败告诉 magpie「这个账号需要重新登录」，它会打标并停止往这里发请求
+    if ([
+      CredentialState.EXPIRED,
+      CredentialState.TOKEN_FILE_MISSING,
+      CredentialState.NOT_SIGNED_IN,
+      CredentialState.KEYCHAIN_MISSING,
+      CredentialState.KEYCHAIN_DENIED,
+      CredentialState.DECRYPT_FAILED,
+      CredentialState.TOKEN_MALFORMED,
+    ].includes(diagnosis.state)) {
+      error.signIn = 'expired'
+    }
+    throw error
   }
 
   return {
     // ------------------------------------------------------------ 供应商与模型
     config: async (cfg) => {
       cfg.provider ??= {}
+      // 模型表按桌面端自己的目录生成（新增/下架模型时 magpie 自动跟上）；
+      // 读不到客户端文件才回退到内置表。
+      modelTable = loadModelTable()
+      modelTableCheckedAt = Date.now()
+      if (modelTable.source === 'builtin') {
+        say('模型表：使用内置表（未读到桌面端模型目录）')
+      } else {
+        say(`模型表：来自桌面端目录，共 ${modelTable.models.length} 个模型`)
+      }
       // 用 ??= ：不覆盖用户在 magpie 里对 teleagent 的配置
       cfg.provider[PROVIDER] ??= {
         name: 'TeleAgent',
         npm: '@ai-sdk/openai-compatible', // chat completions
         api: TELEAI_BASE_URL,
-        models: buildModels(),
+        models: buildModels(modelTable.models),
       }
       // 默认模型（magpie 会用它给新 agent 一个初始值）
       cfg.provider[PROVIDER].options ??= {}
@@ -182,7 +297,11 @@ export default async function TeleAgentPlugin(input = {}) {
     auth: {
       provider: PROVIDER,
       icon: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwMDVhY2MiLz48cGF0aCBkPSJNMjAgNDJWMjJsMjQgMjBWMjIiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSI1IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIGZpbGw9Im5vbmUiLz48L3N2Zz4=',
-      maxConcurrency: 2,
+      // 与桌面端一致：`userCenter.max_concurrent_tasks` 实测为 3（免费版）。
+      // 上游按这个数排队，插件卡在 2 只是白白少用一个名额；每分钟 20 次与熔断保持不变。
+      maxConcurrency: 3,
+      // token TTL 实测 7 天（expiresIn 604799），按社区做法提前 24 小时续
+      refreshLead: 24 * 60 * 60 * 1000,
 
       methods: [{
         type: 'api',
@@ -222,7 +341,13 @@ export default async function TeleAgentPlugin(input = {}) {
           }
           return {
             type: 'success',
-            key: keyForScope(diagnosis.scope),
+            // 存成 oauth 形态：magpie 才会在 expires 之前调用 auth.refresh。
+            // access 是当前这个账号的登录 JWT（与桌面端磁盘上那份同值）。
+            access: diagnosis.token,
+            refresh: `desktop:${diagnosis.scope}`,
+            expires: diagnosis.expiresAt ?? Date.now() + 6 * 24 * 3600 * 1000,
+            // 我们自己的账号标识（magpie 会把返回的额外字段一并保存）
+            scope: keyForScope(diagnosis.scope),
             // accountName 用于 magpie 的账号显示（它依次看 accountId / metadata.email / email）；
             // expiresAt / scope 是我们自己的字段，随账号一起保存
             accountId: String(diagnosis.accountId ?? diagnosis.scope),
@@ -238,7 +363,97 @@ export default async function TeleAgentPlugin(input = {}) {
             },
           }
         },
+      }, {
+        // 给某个账号单独建一个会话：桌面端切走时会把旧账号 logout，
+        // 但一个独立的浏览器登录会话不受影响，之后就能靠 auth.refresh 续下去。
+        type: 'api',
+        keyless: true,
+        label: '浏览器登录（给该账号单独建会话）',
+        placeholder: '会在窗口里打开天翼登录页，登录完成后自动读取凭据',
+        async authorize() {
+          const { error } = checkAppVersion()
+          if (error) return { type: 'failed', error }
+          try {
+            const result = await startBrowserLogin({ onProgress: (note) => say(note) })
+            return accountResultFromToken(result.token, 'browser')
+          } catch (error) {
+            return {
+              type: 'failed',
+              error: `浏览器登录失败：${String(error?.message ?? error)}`.slice(0, 500),
+            }
+          }
+        },
+      }, {
+        // 浏览器被安全软件挡住时的兜底：手动从 F12 里复制 token
+        type: 'api',
+        label: '手动粘贴 token（F12 → Cookies → operationToken）',
+        prompts: [{
+          type: 'password',
+          key: 'token',
+          message: '粘贴 operationToken / x-token 的值',
+          placeholder: 'eyJ…',
+        }],
+        async authorize(inputs) {
+          const raw = String(inputs?.token ?? '').trim()
+          if (raw === '') return { type: 'failed', error: '没有粘贴 token' }
+          try {
+            return accountResultFromToken(raw, 'manual')
+          } catch (error) {
+            return { type: 'failed', error: String(error?.message ?? error).slice(0, 500) }
+          }
+        },
       }],
+
+      /**
+       * token 续期（magpie 自己的钩子，OpenCode 忽略）。
+       *
+       * 服务端的 `token-refresh` 绑**活动会话**：账号还是当前账号时能续，
+       * 被切走之后返回 `40115 session not found`（终止态）。所以这里：
+       *   - 成功：返回新 access 与 expires，magpie 保存并继续用；
+       *   - 终止态：返回 undefined（旧 token 到期前仍然有效，别提前打 expired）；
+       *   - 其它错误：抛出，magpie 30 秒后再试。
+       *
+       * 续出来的 token 只交给 magpie 保存，不写进我们自己的缓存（缓存存密文）。
+       */
+      async refresh(auth) {
+        const scope = scopeOf(auth)
+        const diagnosis = diagnoseCredential(undefined, scope ? { scope } : {})
+        // 优先用 magpie 手里的 access：它可能是浏览器登录建的**独立会话**，
+        // 和桌面端磁盘上那份不是同一条会话（用错了会 40115）。
+        const accessUsable = (() => {
+          const value = typeof auth?.access === 'string' ? auth.access.trim() : ''
+          if (!value) return ''
+          try {
+            const claims = parseClaims(value)
+            return typeof claims.exp === 'number' && claims.exp * 1000 > Date.now() ? value : ''
+          } catch { return '' }
+        })()
+        const token = accessUsable || (diagnosis.ok ? diagnosis.token : '')
+        if (!token) return undefined
+
+        const meta = readDeviceMeta()
+        const { version } = checkAppVersion()
+        try {
+          const next = await refreshAccessToken({
+            token,
+            deviceId: meta.deviceId,
+            installId: meta.installId,
+            appVersion: version,
+          })
+          return {
+            access: next.access,
+            refresh: auth?.refresh ?? `desktop:${scope}`,
+            expires: Date.now() + next.expiresIn * 1000,
+            ...(scope ? { scope } : {}),
+          }
+        } catch (error) {
+          if (error?.terminal) {
+            say(`续期终止：${error.message}`)
+            return undefined
+          }
+          throw error
+        }
+      },
 
       /** 每个账号的请求：现签 + 现读 token */
       async loader(getAuth) {
@@ -257,9 +472,12 @@ export default async function TeleAgentPlugin(input = {}) {
             // magpie 允许 agent 传任意 model 字符串，上游对未知 id 会静默回落到
             // 默认模型（实测：请求 chat-flash，回的却是另一个厂商的模型）。
             const asked = modelOfBody(init?.body)
-            if (asked && !MODELS.some((m) => m.id === asked)) {
+            // 白名单用**当前生效的模型表**（可能来自桌面端目录），不是内置表：
+            // 3.x 新增的模型只有客户端目录里才有。
+            const known = activeModels()
+            if (asked && !known.some((m) => m.id === asked)) {
               return new Response(JSON.stringify({
-                error: { message: `TeleAgent 没有模型 ${asked}（可用：${MODELS.map((m) => m.id).join(' / ')}）`, type: 'invalid_request_error' },
+                error: { message: `TeleAgent 没有模型 ${asked}（可用：${known.map((m) => m.id).join(' / ')}）`, type: 'invalid_request_error' },
               }), { status: 404, headers: { 'Content-Type': 'application/json' } })
             }
 
@@ -305,9 +523,10 @@ export default async function TeleAgentPlugin(input = {}) {
             if (installation.error) {
               throw Object.assign(new Error(installation.error), { code: installation.code })
             }
+            if (installation.fallback) say(installation.note)
 
             // 凭据每次现读：在桌面端重新登录后不用重启 magpie
-            const diagnosis = readAuth(scope)
+            const diagnosis = readAuth(scope, auth?.access)
             const device = readDeviceMeta()
             const appVersion = installation.version
             if (resolvedVersion !== appVersion) {
@@ -385,21 +604,28 @@ export default async function TeleAgentPlugin(input = {}) {
 
         const auth = await getAuth()
         const scope = scopeOf(auth)
-        const portal = safePortalAuth(scope)
-        if (!portal) {
+        // 老账号（type: api）第一次读用量时升级成可续期形态，之后 magpie 才会排续期
+        ensureRefreshable(auth, diagnoseCredential(undefined, scope ? { scope } : {})).catch(() => {})
+        if (portalAuthCandidates(scope, auth?.access).length === 0) {
           return {
             plan: undefined,
             signIn: 'kept',
-            error: '积分暂不可用：缺少该账号的积分 cookie，请在 TeleAgent 桌面端切到该账号并打开积分页面',
+            error: portalMissingMessage(scope),
             windows: [],
           }
         }
-        const [points, center] = await Promise.all([
-          fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
-          fetchUserCenter(portal).catch(() => ({ ok: false })),
-        ])
-        if (!points.ok) {
-          return { signIn: 'kept', error: points.error ?? '读取积分失败', windows: [] }
+        // cookie / 缓存 / 登录 JWT 逐个试，任一读得出余额就用
+        let center = { ok: false }
+        const points = await withPortalAuth(scope, auth?.access, async (portal) => {
+          const [pointsResult, centerResult] = await Promise.all([
+            fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
+            fetchUserCenter(portal).catch(() => ({ ok: false })),
+          ])
+          center = centerResult
+          return pointsResult
+        })
+        if (!points?.ok) {
+          return { signIn: 'kept', error: points?.error ?? '读取积分失败', windows: [] }
         }
         const windows = [{
           // balance：预付钱包式余额，没有 used/limit，不参与「用尽」判断
@@ -424,20 +650,26 @@ export default async function TeleAgentPlugin(input = {}) {
 
         const auth = await getAuth()
         const scope = scopeOf(auth)
-        const portal = safePortalAuth(scope)
-        if (!portal) return { outcome: 'failed', message: '读不到积分凭据（cookie）：在 TeleAgent 桌面端登录一次' }
+        if (portalAuthCandidates(scope, auth?.access).length === 0) {
+          return { outcome: 'failed', message: portalMissingMessage(scope) }
+        }
         try {
           // 先读状态：今天已经签过就报 done（不是 failed），**不碰领取接口**
-          const before = await fetchDailyStatus(portal)
-          if (!before.ok) return { outcome: 'failed', message: before.error ?? '读取签到状态失败' }
-          if (before.claimedToday) return { outcome: 'done', message: '今天已经签过了' }
-          if (before.visible === false) return { outcome: 'inactive', message: '当前没有签到活动' }
+          const result = await withPortalAuth(scope, auth?.access, async (portal) => {
+            const before = await fetchDailyStatus(portal)
+            if (!before.ok) return { ok: false, outcome: 'failed', message: before.error ?? '读取签到状态失败' }
+            if (before.claimedToday) return { ok: true, outcome: 'done', message: '今天已经签过了' }
+            if (before.visible === false) return { ok: true, outcome: 'inactive', message: '当前没有签到活动' }
 
-          const r = await claimDaily(portal)
-          if (!r.ok) return { outcome: 'failed', message: r.error ?? '签到失败' }
-          // 领取接口 2xx 但复查仍是未签：如实报 failed，让 magpie 当天稍后再试
-          if (!r.claimed) return { outcome: 'failed', message: '领取接口返回成功，但复查仍显示未签到' }
-          return { outcome: 'claimed', credit: Number(r.points ?? 0), message: '签到成功' }
+            const r = await claimDaily(portal)
+            if (!r.ok) return { ok: false, outcome: 'failed', message: r.error ?? '签到失败' }
+            // 领取接口 2xx 但复查仍是未签：如实报 failed，让 magpie 当天稍后再试
+            if (!r.claimed) return { ok: false, outcome: 'failed', message: '领取接口返回成功，但复查仍显示未签到' }
+            return { ok: true, outcome: 'claimed', credit: Number(r.points ?? 0), message: '签到成功' }
+          })
+          if (!result) return { outcome: 'failed', message: '拿不到积分凭据：在 TeleAgent 桌面端登录一次' }
+          const { ok, ...rest } = result
+          return rest
         } catch (error) {
           return { outcome: 'failed', message: String(error?.message ?? error) }
         }
@@ -454,9 +686,10 @@ export default async function TeleAgentPlugin(input = {}) {
       id: PROVIDER,
       async models(provider) {
         const out = {}
+        const table = activeModels()
         for (const [id, model] of Object.entries(provider.models)) {
-          const known = MODELS.find((m) => m.id === id)
-          out[id] = known ? { ...model, rate: known.rate } : model
+          const known = table.find((m) => m.id === id)
+          out[id] = known?.rate ? { ...model, rate: known.rate } : model
         }
         return out
       },
@@ -488,14 +721,23 @@ export default async function TeleAgentPlugin(input = {}) {
           if (error) return { ok: false, error }
 
           const scope = currentAccountScope()
-          const portal = safePortalAuth(scope)
-          if (!portal) return { ok: false, error: '读不到积分凭据（cookie）：在 TeleAgent 桌面端登录一次' }
-          const [points, daily, center] = await Promise.all([
-            fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
-            fetchDailyStatus(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
-            fetchUserCenter(portal).catch(() => ({ ok: false })),
-          ])
-          if (!points.ok) return { ok: false, error: points.error ?? '读取积分失败' }
+          // 工具调用没有账号上下文，拿不到 magpie 续期后的 access
+          if (portalAuthCandidates(scope, undefined).length === 0) {
+            return { ok: false, error: portalMissingMessage(scope) }
+          }
+          let daily = { ok: false }
+          let center = { ok: false }
+          const points = await withPortalAuth(scope, undefined, async (portal) => {
+            const [pointsResult, dailyResult, centerResult] = await Promise.all([
+              fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
+              fetchDailyStatus(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
+              fetchUserCenter(portal).catch(() => ({ ok: false })),
+            ])
+            daily = dailyResult
+            center = centerResult
+            return pointsResult
+          })
+          if (!points?.ok) return { ok: false, error: points?.error ?? '读取积分失败' }
           return {
             ok: true,
             balance: points.balance ?? null,
@@ -550,13 +792,74 @@ function currentAccountScope() {
   return d.ok ? d.scope : ''
 }
 
-/** 读 portal 凭据（永不抛） */
-function safePortalAuth(scope) {
-  try {
-    return readPortalAuth(undefined, scope || undefined)
-  } catch {
-    return null
+/**
+ * portal 凭据候选（按优先级）：cookie → 缓存 cookie → 登录 JWT。
+ *
+ * 为什么是「链」而不是「择一」：桌面端运行期间 `Network/Cookies` 被独占
+ * （issue #4 / #18），而切号后旧账号的 cookie 与 `token.json` 都会被清掉——
+ * 两种来源都可能失效，且失效方式不同（读不到 / 读到但被上游拒绝），
+ * 所以调用方逐个尝试，任一成功即用。
+ *
+ * @param {string} scope
+ * @returns {Array<{userId: string, operationToken: string, operToken: string, source: string}>}
+ */
+function portalAuthCandidates(scope, accessToken) {
+  const out = []
+  const push = (auth) => {
+    if (!auth?.operationToken) return
+    // 同一份凭据不重复试（缓存与现读可能解析出同一串）
+    if (out.some((item) => item.operationToken === auth.operationToken)) return
+    out.push(auth)
   }
+
+  // magpie 续期出来的 access 最新，优先用
+  const access = typeof accessToken === 'string' ? accessToken.trim() : ''
+  if (access !== '') {
+    const userId = userIdFromScope(scope) || userIdFromOwner()
+    push(portalAuthFromToken(userId, access))
+  }
+
+  try { push(readPortalAuth(undefined, scope || undefined)) } catch { /* 忽略，继续下一个来源 */ }
+
+  try {
+    const diagnosis = diagnoseCredential(undefined, scope ? { scope } : {})
+    if (diagnosis.ok) {
+      const userId = userIdFromScope(diagnosis.scope) || userIdFromOwner()
+      push(portalAuthFromToken(userId, diagnosis.token))
+    }
+  } catch { /* 忽略 */ }
+
+  return out
+}
+
+/**
+ * 完全拿不到凭据时的报错（带上是哪种情况、该怎么办）。
+ *
+ * 「客户端切换账号会删掉旧账号的凭据」是最常见的原因，直接把这条说出来，
+ * 比笼统的「请登录一次」有用得多。
+ */
+function portalMissingMessage(scope) {
+  const diagnosis = diagnoseCredential(undefined, scope ? { scope } : {})
+  if (!diagnosis.ok) {
+    return `积分暂不可用：${diagnosis.detail}${diagnosis.remedy ? `；${diagnosis.remedy}` : ''}`
+  }
+  return '积分暂不可用：拿不到该账号的积分凭据，请在 TeleAgent 桌面端登录后重试'
+}
+
+/**
+ * 依次用候选凭据调 portal，返回第一个成功的结果；全失败返回最后一个。
+ * @param {string} scope
+ * @param {(auth: object) => Promise<any>} call
+ */
+async function withPortalAuth(scope, accessToken, call) {
+  const candidates = portalAuthCandidates(scope, accessToken)
+  if (candidates.length === 0) return null
+  let last = null
+  for (const auth of candidates) {
+    last = await call(auth)
+    if (last?.ok) return last
+  }
+  return last
 }
 
 /**

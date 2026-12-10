@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { writeAsar } from './helpers/asar-fixture.mjs'
 
 import TeleAgentPlugin, { PROVIDER, _internal } from '../index.mjs'
-import { MODELS } from '../lib/models.mjs'
+import { MODELS, loadModelTable } from '../lib/models.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PKG = JSON.parse(readFileSync(path.join(HERE, '..', 'package.json'), 'utf8'))
@@ -79,14 +79,15 @@ describe('插件导出', () => {
 })
 
 describe('config 钩子', () => {
-  it('声明供应商与 5 个模型', async () => {
+  it('声明供应商与模型表里的全部模型', async () => {
     const h = await hooks()
     const cfg = {}
     await h.config(cfg)
     const provider = cfg.provider[PROVIDER]
     expect(provider.name).toBe('TeleAgent')
     expect(provider.npm).toBe('@ai-sdk/openai-compatible')
-    expect(Object.keys(provider.models)).toEqual(MODELS.map((m) => m.id))
+    // 模型表可能是客户端目录（机器上装了桌面端）或内置表，两者都必须原样声明
+    expect(Object.keys(provider.models)).toEqual(loadModelTable().models.map((m) => m.id))
   })
 
   it('用 ??= ，不覆盖用户已有的配置', async () => {
@@ -112,7 +113,10 @@ describe('provider.models 钩子', () => {
     await h.config(cfg)
     const provider = cfg.provider[PROVIDER]
     const listed = await h.provider.models(provider)
-    for (const m of MODELS) expect(listed[m.id].rate).toBe(m.rate)
+    for (const m of loadModelTable().models) {
+      if (!m.rate) continue // 限时免费的模型没有倍率
+      expect(listed[m.id].rate).toBe(m.rate)
+    }
   })
 
   it('不认识的模型原样返回（不丢字段、不抛）', async () => {
@@ -193,7 +197,7 @@ describe('登录方式', () => {
 
   it('auth 里声明并发上限（账号存活参数）', async () => {
     const h = await hooks()
-    expect(h.auth.maxConcurrency).toBe(2)
+    expect(h.auth.maxConcurrency).toBe(3)
   })
 
   it('usage / checkin 都是 magpie 自己的钩子', async () => {

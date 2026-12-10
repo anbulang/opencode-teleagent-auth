@@ -65,7 +65,7 @@ describe('登录与刷新账号状态', () => {
     signIn()
     const result = await method.authorize({ scope: cached[0].options[0].value })
     expect(result.type).toBe('success')
-    expect(result.key).toBe('v1_public_42')
+    expect(result.scope).toBe('v1_public_42')
     expect(result.metadata.scope).toBe('v1_public_42')
   })
 
@@ -74,7 +74,7 @@ describe('登录与刷新账号状态', () => {
     signIn()
     const result = await hooks.auth.methods[0].authorize({ scope: '__none__' })
     expect(result.type).toBe('success')
-    expect(result.key).toBe('v1_public_42')
+    expect(result.scope).toBe('v1_public_42')
   })
 
   it('还未登录时提示登录，不暴露占位符 token.json 错误', async () => {
@@ -111,13 +111,13 @@ describe('登录与刷新账号状态', () => {
     expect((await method.authorize({ scope: 'v1_public_42' })).type).toBe('success')
   })
 
-  it('读不到安装版本时拒绝登录并提示安装路径', async () => {
+  it('读不到安装版本时仍可登录（客户端不是必需的）', async () => {
     signIn()
     process.env.TELEAGENT_APP_PATH = path.join(home, 'missing')
     const method = (await TeleAgentPlugin()).auth.methods[0]
     const result = await method.authorize({ scope: 'v1_public_42' })
-    expect(result.type).toBe('failed')
-    expect(result.error).toContain('TELEAGENT_APP_PATH')
+    expect(result.type).toBe('success')
+    expect(result.access).toBeTruthy()
   })
 
   it('已保存账号的模型请求重新检查版本，并使用升级后的版本与网关 key', async () => {
@@ -129,8 +129,15 @@ describe('登录与刷新账号状态', () => {
     })
     installVersion('2.7.0')
     await expect(send()).rejects.toMatchObject({ code: 'app_version_unsupported' })
+    // 客户端不在（卸载/重装）：不再拒绝，改用兜底版本继续发请求
     installVersion(undefined)
-    await expect(send()).rejects.toMatchObject({ code: 'app_version_unknown' })
+    let fallbackHeader
+    globalThis.fetch = async (_url, init) => {
+      fallbackHeader = new Headers(init.headers).get('X-App-Version')
+      return new Response('{"ok":true}')
+    }
+    expect((await send()).status).toBe(200)
+    expect(fallbackHeader).toBeTruthy()
 
     let sentHeaders
     globalThis.fetch = async (_url, init) => {
@@ -147,17 +154,32 @@ describe('登录与刷新账号状态', () => {
     expect(sentHeaders.get('Authorization')).toBe('Bearer fixture-updated-key')
   })
 
-  it('登录后刷新积分：缺少 cookie 不要求重新登录，模型请求仍可签名发出', async () => {
+  it('登录后刷新积分：缺少 cookie 时回退登录 JWT，不要求重新登录', async () => {
     signIn()
     const hooks = await TeleAgentPlugin({ magpie: { options: { apiKey: 'fixture-gateway-key' } } })
     const result = await hooks.auth.methods[0].authorize({ scope: 'v1_public_42' })
     expect(result.type).toBe('success')
     // Magpie 的 api 登录保存 key + metadata，随后 tab 刷新通过 usage 查询积分。
-    const getAuth = async () => ({ type: 'api', key: result.key, metadata: result.metadata })
+    const getAuth = async () => ({ type: 'oauth', scope: result.scope, access: result.access, metadata: result.metadata })
+    // 桌面端运行时 cookie 库被独占（Windows 错误 32）：portal 必须改用登录 JWT
+    const seen = []
+    globalThis.fetch = async (url, init) => {
+      const u = String(url)
+      const headers = new Headers(init?.headers)
+      seen.push({ url: u, token: headers.get('X-Token'), userId: headers.get('userId') })
+      if (u.includes('/points/detail')) return new Response(JSON.stringify({ code: 200, data: { pointsBalance: 123.5 } }))
+      if (u.includes('/companyStore/userCenter')) return new Response(JSON.stringify({ code: 200, data: { plan_display_name: '免费版' } }))
+      throw new Error(`unexpected request ${u}`)
+    }
     const usage = await hooks.auth.usage(getAuth)
-    expect(usage.windows).toEqual([])
-    expect(usage.error).toContain('积分')
     expect(usage.signIn).toBe('kept')
+    expect(usage.error).toBeUndefined()
+    expect(usage.plan).toBe('免费版')
+    expect(usage.windows[0].balance).toBe(123.5)
+    // X-Token 必须是这个账号自己的登录 JWT，userId 头来自账号目录名
+    expect(seen.length).toBe(2)
+    expect(seen[0].token).toContain('fixture-signature')
+    expect(seen[0].userId).toBe('42')
     const opts = await hooks.auth.loader(getAuth)
     let requests = 0
     globalThis.fetch = async () => {
