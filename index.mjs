@@ -29,7 +29,7 @@
  * 上游对自动化流量敏感：两个账号曾因合成探测被封。插件内置并发 2 / 每分钟 20 次 /
  * 401·403 熔断 10 分钟，并且**不做**任何启动自检式的聊天请求。
  */
-import { buildModels, MODELS, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
+import { allModels, buildModels, MODELS, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
 import {
   diagnoseCredential,
   listCredentialScopes,
@@ -257,9 +257,12 @@ export default async function TeleAgentPlugin(input = {}) {
             // magpie 允许 agent 传任意 model 字符串，上游对未知 id 会静默回落到
             // 默认模型（实测：请求 chat-flash，回的却是另一个厂商的模型）。
             const asked = modelOfBody(init?.body)
-            if (asked && !MODELS.some((m) => m.id === asked)) {
+            // 目录 = 5 个官方档位 + 桌面端 `model-catalog.json` 里的尝鲜模型；
+            // 每次请求读一次（文件很小），桌面端换了模型不用重启 magpie。
+            const known = allModels()
+            if (asked && !known.some((m) => m.id === asked)) {
               return new Response(JSON.stringify({
-                error: { message: `TeleAgent 没有模型 ${asked}（可用：${MODELS.map((m) => m.id).join(' / ')}）`, type: 'invalid_request_error' },
+                error: { message: `TeleAgent 没有模型 ${asked}（可用：${known.map((m) => m.id).join(' / ')}）`, type: 'invalid_request_error' },
               }), { status: 404, headers: { 'Content-Type': 'application/json' } })
             }
 
@@ -446,17 +449,19 @@ export default async function TeleAgentPlugin(input = {}) {
 
     // ---------------------------------------------------- 每个账号的模型清单
     //
-    // 本机每个账号的模型都一样（同一个上游目录），所以从 `MODELS` 里按 id 补回
-    // 厂商自己的字段。**`rate` 必须在 models 钩子里重新给一遍**：`config` 钩子里的
+    // 本机每个账号的模型都一样（同一个上游目录），所以从 `allModels()` 里按 id
+    // 补回厂商自己的字段。**`rate` 必须在 models 钩子里重新给一遍**：`config` 钩子里的
     // `rate` 只会用来构建 OpenCode 的 Model（那一层没有 rate 字段），magpie 是
-    // 从 models 钩子的返回值上读 `rate` / `free` / `rateWas` 的。
+    // 从 models 钩子的返回值上读 `rate` / `free` / `rateWas` 的。免费模型
+    // （目录里没有倍率）不补 `rate`，留给 magpie 自己判断。
     provider: {
       id: PROVIDER,
       async models(provider) {
+        const catalog = allModels()
         const out = {}
         for (const [id, model] of Object.entries(provider.models)) {
-          const known = MODELS.find((m) => m.id === id)
-          out[id] = known ? { ...model, rate: known.rate } : model
+          const known = catalog.find((m) => m.id === id)
+          out[id] = known?.rate ? { ...model, rate: known.rate } : model
         }
         return out
       },
@@ -678,6 +683,7 @@ function jsonResponse(status, body) {
 }
 
 export const _internal = {
+  allModels,
   buildModels,
   MODELS,
   TELEAI_BASE_URL,

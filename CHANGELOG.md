@@ -3,6 +3,20 @@
 本仓库与 npm 包同名，都是 `opencode-teleagent-auth`（magpie / OpenCode 的 TeleAgent 供应商插件）；
 不依赖、也不包含 DeepSeek Harness 的插件。
 
+## 未发布
+
+桌面端按账号放开的「尝鲜」模型（`xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a`）现在
+自动出现在 `teleagent` 下，不再只有 5 个官方档位：
+
+- `lib/models.mjs` 新增 `readCatalogModels()` / `allModels()`：每次取模型清单都读一遍
+  `~/.local/share/TeleAgent/users/<scope>/model-catalog.json`，把官方 5 档之外的模型
+  追加进选择器；上限、倍率按目录里的值，倍率缺失（免费）时不给 `rate`；
+- 目录里读到的模型一律按**不支持图片**声明（没实测过）；
+- 目录读不到（没装桌面端 / 没登录 / JSON 损坏）自动降级成 5 档，不抛错；
+- model id 过白名单形状才收（`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`），最多补 20 个；
+- 新增 `test/models.test.mjs`（坏 JSON、缺上限、坏 id、官方 id 去重、免费模型不给 `rate`）；
+  既有模型测试改成显式传 `buildModels(MODELS)`，不再依赖本机是否装了桌面端。
+
 ## 0.2.2 — 2026-12-04
 
 修「老会话一直 400、新会话正常」：
