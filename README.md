@@ -11,7 +11,7 @@
 <h1 align="center">opencode-teleagent-auth</h1>
 
 <p align="center">
-  把本机登录的 <b>TeleAgent</b>（天翼 AI 星辰超级智能体桌面端）的 5 个模型接进 <b>magpie</b>（OpenCode）。
+  把本机登录的 <b>TeleAgent</b>（天翼 AI 星辰超级智能体桌面端）的模型接进 <b>magpie</b>（OpenCode）：官方 5 档，加上桌面端目录里的尝鲜模型。
   <br>
   复用桌面端已有登录态，<b>不需要注册新账号、不需要 API key</b>。
 </p>
@@ -24,6 +24,7 @@
 ## ✨ 特性
 
 - **5 个官方模型**：智能 / 旗舰 / 极速 / 轻量 / 轻速，上下文 400K / 100K，带图片输入与积分倍率
+- **尝鲜模型自动出现**：桌面端 `model-catalog.json` 里的 `qwen4-max`、`kimi-k3.1-pro-a`、`xing4.1-preview` 等，不用改插件、不用等发版
 - **无 API key 登录**：读本机 TeleAgent 登录态（macOS 钥匙串 / Windows DPAPI），点一下「读取本机登录态」
 - **请求现场签名**：每请求现读 token、现签两步 HMAC，带设备指纹，与桌面端内核一致
 - **OpenAI 兼容**：真流式、多轮、工具调用、`reasoning_content` 思维链原样交给 magpie
@@ -48,6 +49,25 @@
 
 图片支持是实测结论，不是上游目录的声明：`chat-lite` 会给 200 但答非所问，`chat-nano` 报
 `is not a multimodal model`，`chat-flagship` 报 `1210`，所以都按「不支持」声明。
+
+### 尝鲜模型（读桌面端目录）
+
+桌面端会把按账号放开的「尝鲜」模型写进自己的目录：
+
+- macOS / Linux：`~/.local/share/TeleAgent/users/<scope>/model-catalog.json`
+- Windows：`%USERPROFILE%\.local\share\TeleAgent\users\<scope>\model-catalog.json`
+
+插件每次取模型清单都会读一遍这份文件，把**官方 5 档之外**的模型追加到选择器后面：
+
+```bash
+magpie provider models teleagent       # qwen4-max / kimi-k3.1-pro-a / xing4.1-preview…
+magpie provider test teleagent <id>    # 单个模型一次真实请求；别循环跑（见「封号复盘」）
+```
+
+- 上下文、输出上限、积分倍率都按目录里的值走（例如 `xing4.1-preview` 1024K / 128K；目录里没有倍率 = 免费，插件就不给 `rate`）；
+- 这些模型**一律按不支持图片**声明：没有实测过，图片请求在本地就 400，不会打到上游、不花积分；
+- 桌面端升级、放开的模型变了 → 重跑一次 `magpie provider models teleagent` 就同步，不用更新插件；
+- 读不到目录（没装桌面端、没登录、JSON 损坏）时自动退回 5 个官方档位，不影响使用。
 
 ## 前置条件
 
@@ -302,7 +322,7 @@ sig = hex(HMAC-SHA256(key, msg))
 | `lib/installation.mjs` | Windows/macOS 安装路径、ASAR 内容与版本读取 |
 | `lib/sign.mjs` | 两步 HMAC、请求头组装、按账号签名的 fetch |
 | `lib/guard.mjs` | 并发 / 每分钟 / 熔断 / 空闲回调 |
-| `lib/models.mjs` | 5 个模型目录与 `buildModels()` |
+| `lib/models.mjs` | 5 个官方档位 + 桌面端 `model-catalog.json` 的读取与 `buildModels()` |
 | `lib/apikey.mjs` | 网关 apiKey 四级解析 |
 | `lib/portal.mjs` | 积分与签到（网络与 sqlite 可注入） |
 | `docs/PROTOCOL.md` | 协议笔记：签名 / 凭据 / portal / 封号复盘（本仓库唯一知识来源） |

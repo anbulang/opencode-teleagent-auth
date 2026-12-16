@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { writeAsar } from './helpers/asar-fixture.mjs'
 
 import TeleAgentPlugin, { PROVIDER, _internal } from '../index.mjs'
-import { MODELS } from '../lib/models.mjs'
+import { allModels, MODELS } from '../lib/models.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PKG = JSON.parse(readFileSync(path.join(HERE, '..', 'package.json'), 'utf8'))
@@ -86,7 +86,7 @@ describe('config 钩子', () => {
     const provider = cfg.provider[PROVIDER]
     expect(provider.name).toBe('TeleAgent')
     expect(provider.npm).toBe('@ai-sdk/openai-compatible')
-    expect(Object.keys(provider.models)).toEqual(MODELS.map((m) => m.id))
+    expect(Object.keys(provider.models)).toEqual(allModels().map((m) => m.id))
   })
 
   it('用 ??= ，不覆盖用户已有的配置', async () => {

@@ -118,13 +118,13 @@ describe('模型清单不越权声明档位', () => {
     // capabilities.reasoning（布尔），档位来自它自己的 provider 配置
     // （Provider.ModelEfforts / SetModelEfforts）；`reasoningEfforts` 只出现在
     // magpie 自己的 agent 设置结构里（yaml 标签），不是插件模型字段。
-    for (const m of Object.values(buildModels())) {
+    for (const m of Object.values(buildModels(MODELS))) {
       expect(m.reasoningEfforts).toBeUndefined()
     }
   })
 
   it('目录里的 5 个模型仍然都有 rate', () => {
-    const models = buildModels()
+    const models = buildModels(MODELS)
     expect(Object.keys(models)).toHaveLength(5)
     for (const id of MODELS.map((m) => m.id)) expect(models[id].rate).toBeTruthy()
   })

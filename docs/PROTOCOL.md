@@ -153,6 +153,41 @@ sig = hex(HMAC-SHA256(key, msg))
 不是上游目录的声明——客户端自己的目录把 `chat-pro`/`chat-flash` 标成
 `Input.Image:false`，与实测不符，以实测为准。
 
+### 尝鲜模型：账号级 `model-catalog.json`
+
+`TeleAgent.jsonc` 里只有上面 5 档；按账号放开的「尝鲜」模型另有一份文件，
+桌面端用它渲染选择器里的额外入口：
+
+`~/.local/share/TeleAgent/users/<scope>/model-catalog.json`
+（Windows：`%USERPROFILE%\.local\share\TeleAgent\users\<scope>\model-catalog.json`）
+
+```jsonc
+{ "state": { "catalog": { "groups": [
+  { "key": "preset",   "title": "预置模型", "models": [ /* chat-pro / chat-flagship / chat-flash */ ] },
+  { "key": "frontier", "title": "尝鲜",     "models": [
+      { "modelID": "xing4.1-preview",  "displayName": "天翼星辰 4.1",
+        "limits": { "context": 1024000, "output": 128000 } },          // 无 creditMultiplier = 免费
+      { "modelID": "qwen4-max",        "displayName": "Qwen4-Max",
+        "limits": { "context": 200000,  "output": 65536 }, "creditMultiplier": 2.1 },
+      { "modelID": "kimi-k3.1-pro-a",  "displayName": "Kimi K3.1 Pro",
+        "limits": { "context": 200000,  "output": 65536 }, "creditMultiplier": 4.3 }
+  ] }
+] } }
+```
+
+2026-12-16 实测（同一账号，`magpie provider test teleagent`，每个一次）：
+`xing4.1-preview` 1130 ms、`qwen4-max` 2418 ms、`kimi-k3.1-pro-a` 2307 ms，全部 200 ——
+这三个 id 是真的，不是客户端 UI 独有的路由。`limits.context` / `limits.output`
+就是上游的上下文与输出上限，`creditMultiplier` 是积分倍率。
+
+插件因此每次取模型清单都读一遍这份文件（`lib/models.mjs` 的 `readCatalogModels()`），
+官方 5 档之外的追加进去；倍率缺失就不给 `rate`，图片一律按不支持声明。两个坑：
+
+- 目录里的 `modelID` 必须过白名单形状（`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`），
+  否则拼进选择器/请求体是注入面；
+- 读不到目录是**常态**（没装桌面端 / 没登录 / 旧版本没有这个文件），
+  必须降级成 5 档，不能抛错——它在 `config` 钩子里跑，抛一次整个 provider 消失。
+
 ### 图片：三种 400 的文案不一样，别混为一谈（2026-12-03 复测）
 
 2026-12-03 用同一账号、同一 `chat-pro` 做了 19 次直连：14 种合法图片形状（`image_url`

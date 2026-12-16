@@ -276,7 +276,7 @@ describe('MODELS / buildModels', () => {
 
   it('只有实测支持视觉的模型声明图片', () => {
     expect(VISION_MODEL_IDS).toEqual(['chat-pro', 'chat-flash'])
-    const models = buildModels()
+    const models = buildModels(MODELS)
     expect(models['chat-pro'].modalities.input).toContain('image')
     expect(models['chat-flash'].modalities.input).toContain('image')
     for (const id of ['chat-flagship', 'chat-lite', 'chat-nano']) {
@@ -286,7 +286,7 @@ describe('MODELS / buildModels', () => {
   })
 
   it('每个模型都带 rate / reasoning / tool_call / interleaved', () => {
-    const models = buildModels()
+    const models = buildModels(MODELS)
     for (const m of Object.values(models)) {
       expect(m.rate).toBeTruthy()
       expect(m.reasoning).toBe(true)
