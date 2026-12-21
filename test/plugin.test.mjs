@@ -17,6 +17,18 @@ import { MODELS } from '../lib/models.mjs'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PKG = JSON.parse(readFileSync(path.join(HERE, '..', 'package.json'), 'utf8'))
 
+// 这些单测不读本机的真实数据目录：否则模型目录存在时会多出本机特有的模型，
+// 断言就跟着变的了（CI 上没有这个目录）。默认走静态 5 个模型。
+let previousTeleagentData
+beforeEach(() => {
+  previousTeleagentData = process.env.TELEAGENT_DATA
+  process.env.TELEAGENT_DATA = path.join(os.tmpdir(), 'teleagent-plugin-test-no-data')
+})
+afterEach(() => {
+  if (previousTeleagentData === undefined) delete process.env.TELEAGENT_DATA
+  else process.env.TELEAGENT_DATA = previousTeleagentData
+})
+
 async function hooks(options = {}) {
   return TeleAgentPlugin({ magpie: { options }, client: { app: { log() {} } } })
 }

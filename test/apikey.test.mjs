@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { readApiKeyFromAsar, readApiKeyFromConfig, resolveApiKey } from '../lib/apikey.mjs'
+import { readApiKeyFromAsar, readApiKeysFromAsar, readApiKeyFromConfig, resolveApiKey, resolveApiKeys } from '../lib/apikey.mjs'
 
 let dir = ''
 
@@ -70,25 +70,42 @@ describe('readApiKeyFromAsar', () => {
     const bundle = makeBundle({
       'dist-electron/main-runtime-abc123.js': `
         const n$t = { NewApi: { id: "new-api", name: "预置模型", options: {
-          baseURL: aNe, apiKey: "sk-testkey1234", headers: lNe, useSuperAgentAuth: !0 } } }
+          baseURL: aNe, apiKey: "sk-fixture-main-123456", headers: lNe, useSuperAgentAuth: !0 } } }
       `,
     })
-    expect(readApiKeyFromAsar(bundle)).toBe('sk-testkey1234')
+    expect(readApiKeyFromAsar(bundle)).toBe('sk-fixture-main-123456')
   })
 
-  it('文件不叫 main-runtime-*.js 时读不到（结构变了就明确失败，不乱猜）', () => {
-    const bundle = makeBundle({ 'dist-electron/main.jsc': 'id: "new-api", apiKey: "sk-shouldnot" ' })
+  it('3.x：main.jsc 字节码里的 sk- 常量也能读（按 latin1 扫描）', () => {
+    const bundle = makeBundle({
+      'dist-electron/main.jsc': 'new-api-apiKey: "sk-fixture-jsc-123456"',
+    })
+    expect(readApiKeyFromAsar(bundle)).toBe('sk-fixture-jsc-123456')
+  })
+
+  it('别的入口文件不读（只认 main / main-runtime-*.js / main.jsc）', () => {
+    const bundle = makeBundle({ 'dist-electron/other.js': 'id: "new-api", apiKey: "sk-should-not-be-read-1234"' })
     expect(readApiKeyFromAsar(bundle)).toBe('')
   })
 
-  it('只认 new-api 那一段，别处的 apiKey 不抓', () => {
+  it('多个 sk- 常量都保留为候选，离 new-api 锚点最近的排第一', () => {
     const bundle = makeBundle({
       'dist-electron/main-runtime-x.js': `
-        const other = { apiKey: "sk-elsewhere-9999" }
-        const n$t = { NewApi: { id: "new-api", options: { apiKey: "sk-the-new-api" } } }
+        const other = { apiKey: "sk-other-fixture-key-123456" }
+        const n$t = { NewApi: { id: "new-api", options: { apiKey: "sk-the-new-api-0001" } } }
       `,
     })
-    expect(readApiKeyFromAsar(bundle)).toBe('sk-the-new-api')
+    expect(readApiKeysFromAsar(bundle)[0]).toBe('sk-the-new-api-0001')
+    expect(readApiKeyFromAsar(bundle)).toBe('sk-the-new-api-0001')
+    expect(readApiKeysFromAsar(bundle)).toContain('sk-other-fixture-key-123456')
+  })
+
+  it('离所有锚点都远的 sk- 常量不当候选', () => {
+    const far = 'x'.repeat(2000)
+    const bundle = makeBundle({
+      'dist-electron/main-runtime-x.js': `NewApi apiKey: "sk-anchor-near-key-001" ${far} "sk-far-away-fixture-key-9999"`,
+    })
+    expect(readApiKeysFromAsar(bundle)).toEqual(['sk-anchor-near-key-001'])
   })
 
   it('asar 不存在时返回空串（不抛）', () => {
@@ -107,17 +124,17 @@ describe('readApiKeyFromAsar', () => {
     const resources = path.join(install, 'resources')
     fs.mkdirSync(resources, { recursive: true })
     makeAsar(path.join(resources, 'app.asar'), {
-      'dist-electron/main-runtime-win.js': 'id: "new-api", options: { apiKey: "sk-test-windows" }',
+      'dist-electron/main-runtime-win.js': 'id: "new-api", options: { apiKey: "sk-fixture-windows-12345" }',
     })
-    expect(readApiKeyFromAsar({ env: { TELEAGENT_APP_PATH: install } })).toBe('sk-test-windows')
+    expect(readApiKeyFromAsar({ env: { TELEAGENT_APP_PATH: install } })).toBe('sk-fixture-windows-12345')
   })
 
   it('已知 resources 目录时直接读取，不依赖默认安装位置', () => {
     const bundle = makeBundle({
-      'dist-electron/main-runtime-x.js': 'id: "new-api", options: { apiKey: "sk-test-resources" }',
+      'dist-electron/main-runtime-x.js': 'id: "new-api", options: { apiKey: "sk-fixture-resources-1234" }',
     })
     expect(readApiKeyFromAsar({ resources: path.join(bundle, 'Contents', 'Resources') }))
-      .toBe('sk-test-resources')
+      .toBe('sk-fixture-resources-1234')
   })
 })
 
@@ -178,11 +195,25 @@ describe('resolveApiKey 的优先级', () => {
 
   it('配置和环境变量都缺失时读取指定安装包', () => {
     const bundle = makeBundle({
-      'dist-electron/main-runtime-x.js': 'id: "new-api", options: { apiKey: "sk-test-resolver" }',
+      'dist-electron/main-runtime-x.js': 'id: "new-api", options: { apiKey: "sk-fixture-resolver-1234" }',
     })
     const result = resolveApiKey({ home: path.join(dir, 'none'), env: {}, resources: path.join(bundle, 'Contents', 'Resources') })
-    expect(result.key === 'sk-test-resolver').toBe(true)
+    expect(result.key === 'sk-fixture-resolver-1234').toBe(true)
     expect(result.source).toBe('桌面端安装包')
+  })
+
+  it('resolveApiKeys 返回全部候选；显式配置只有一项', () => {
+    const bundle = makeBundle({
+      'dist-electron/main-runtime-x.js': `
+        const a = { NewApi: { apiKey: "sk-fixture-first-000001" } }
+        const b = { NewApi: { apiKey: "sk-fixture-second-00002" } }
+      `,
+    })
+    const all = resolveApiKeys({ home: path.join(dir, 'none'), env: {}, resources: path.join(bundle, 'Contents', 'Resources') })
+    expect(all.source).toBe('桌面端安装包')
+    expect(all.keys).toEqual(['sk-fixture-first-000001', 'sk-fixture-second-00002'])
+    expect(resolveApiKeys({ explicit: '  sk-explicit  ', home: path.join(dir, 'none'), env: {} }))
+      .toEqual({ keys: ['sk-explicit'], source: '配置' })
   })
 
   it('永远不稳定返回太长/带空白的值', () => {

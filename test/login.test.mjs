@@ -32,7 +32,7 @@ describe('登录与刷新账号状态', () => {
     installVersion('2.7.1')
   })
 
-  function installVersion(version, apiKey = 'fixture-gateway-key') {
+  function installVersion(version, apiKey = 'sk-teleagent-fixture-gateway-key') {
     writeAsar(path.join(home, 'app.asar'), {
       'package.json': JSON.stringify({ version }),
       'dist-electron/main-runtime-fixture.js': `{ id: "new-api", apiKey: "${apiKey}" }`,
@@ -139,12 +139,72 @@ describe('登录与刷新账号状态', () => {
     }
     installVersion('2.7.1')
     expect((await send()).status).toBe(200)
-    expect(sentHeaders.get('Authorization')).toBe('Bearer fixture-gateway-key')
+    expect(sentHeaders.get('Authorization')).toBe('Bearer sk-teleagent-fixture-gateway-key')
 
-    installVersion('2.7.10', 'fixture-updated-key')
+    installVersion('2.7.10', 'sk-teleagent-fixture-updated-key')
     expect((await send()).status).toBe(200)
     expect(sentHeaders.get('X-App-Version')).toBe('2.7.10')
-    expect(sentHeaders.get('Authorization')).toBe('Bearer fixture-updated-key')
+    expect(sentHeaders.get('Authorization')).toBe('Bearer sk-teleagent-fixture-updated-key')
+  })
+
+  it('40105 疑似攻击 → 按可信度换下一个 apiKey 候选重试，换完仍被拒就交回原响应', async () => {
+    signIn()
+    const first = 'sk-first-candidate-11111'
+    const second = 'sk-second-candidate-22222'
+    writeAsar(path.join(home, 'app.asar'), {
+      'package.json': JSON.stringify({ version: '2.7.1' }),
+      // 3.x 的 main.jsc 字节码：离 new-api 锚点最近的是第一个，另一个也要留作候选
+      'dist-electron/main.jsc': `const a={NewApi:{id:"new-api",options:{apiKey:"${first}"}}};const b={apiKey:"${second}"}`,
+    })
+    const hooks = await TeleAgentPlugin()
+    const opts = await hooks.auth.loader(async () => ({ key: 'v1_public_42' }))
+    const seen = []
+    globalThis.fetch = async (_url, init) => {
+      seen.push(new Headers(init.headers).get('Authorization'))
+      if (seen.length === 1) {
+        return new Response('{"code":40105,"message":"您的请求疑似攻击请求"}', { status: 401 })
+      }
+      return new Response('{"ok":true}')
+    }
+    const response = await opts.fetch('https://agent.teleai.com.cn/superCowork/sapi/api/v1/chat/completions', {
+      method: 'POST', body: '{"model":"chat-flash","messages":[]}',
+    })
+    expect(response.status).toBe(200)
+    expect(seen).toEqual([`Bearer ${first}`, `Bearer ${second}`])
+
+    // 所有候选都被 40105 拒绝：不循环，把最后一个上游响应原样交回宿主。
+    // 用一个新 loader（候选下标重置回第一个），模拟本次请求从 #1 开始就被拒。
+    seen.length = 0
+    globalThis.fetch = async (_url, init) => {
+      seen.push(new Headers(init.headers).get('Authorization'))
+      return new Response('{"code":40105,"message":"您的请求疑似攻击请求"}', { status: 401 })
+    }
+    const fresh = await hooks.auth.loader(async () => ({ key: 'v1_public_42' }))
+    const rejected = await fresh.fetch('https://agent.teleai.com.cn/superCowork/sapi/api/v1/chat/completions', {
+      method: 'POST', body: '{"model":"chat-flash","messages":[]}',
+    })
+    expect(rejected.status).toBe(401)
+    expect(seen).toEqual([`Bearer ${first}`, `Bearer ${second}`])
+  })
+
+  it('普通 401 不换 apiKey 候选、不重复发请求', async () => {
+    signIn()
+    writeAsar(path.join(home, 'app.asar'), {
+      'package.json': JSON.stringify({ version: '2.7.1' }),
+      'dist-electron/main.jsc': 'const a={NewApi:{id:"new-api",options:{apiKey:"sk-first-candidate-11111"}}};const b={apiKey:"sk-second-candidate-22222"}',
+    })
+    const hooks = await TeleAgentPlugin()
+    const opts = await hooks.auth.loader(async () => ({ key: 'v1_public_42' }))
+    let requests = 0
+    globalThis.fetch = async () => {
+      requests++
+      return new Response('{"message":"unauthorized"}', { status: 401 })
+    }
+    const response = await opts.fetch('https://agent.teleai.com.cn/superCowork/sapi/api/v1/chat/completions', {
+      method: 'POST', body: '{"model":"chat-flash","messages":[]}',
+    })
+    expect(response.status).toBe(401)
+    expect(requests).toBe(1)
   })
 
   it('登录后刷新积分：缺少 cookie 不要求重新登录，模型请求仍可签名发出', async () => {

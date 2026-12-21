@@ -3,6 +3,23 @@
 本仓库与 npm 包同名，都是 `opencode-teleagent-auth`（magpie / OpenCode 的 TeleAgent 供应商插件）；
 不依赖、也不包含 DeepSeek Harness 的插件。
 
+## 未发布 — TeleAgent 3.x 兼容
+
+- **模型目录跟着桌面端走**：读取 `users/*/model-catalog.json`（取最新一份），新模型
+  `xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a` 等自动出现，显示名 / 倍率 /
+  上下文与输出上限来自目录；内置 5 个模型补齐，目录不存在时仍用静态表。loader 的
+  模型白名单与 `models` 钩子的 `rate` 都改用同一份快照。
+- **Windows 自定义安装位置**：除常见目录外，还读取卸载登记（`HKLM/HKCU ...\Uninstall`）
+  的安装目录与版本；显式传入 `TELEAGENT_APP_PATH` / `resources` 但读不到版本时
+  不再回落到注册表里的另一个安装。
+- **3.x 的网关 apiKey**：支持 `dist-electron/main.jsc`（字节码里按锚点找 `sk-` 常量），
+  `resolveApiKeys()` 返回按可信度排序的候选，`40105` 时依次换下一个重试。
+- **积分与签到**：cookie 排序兼容 `owner%3A` 分区与 `current-owner.json` 的
+  `ownerDir`/`userId` 映射；cookie 域匹配 `*.teleai.com.cn`（含父域与 `operation_token`
+  别名）；`EBUSY/EPERM/EACCES` 重试并保留失败原因，提示语区分「桌面端独占」与「缺少 cookie」。
+  显式指定账号时仍只读该账号分区，不会回退去读他人分区或主库。
+- 新增 `test/catalog.test.mjs` 及 3.x 账号分区、注册表安装、字节码 key 提取等回归测试。
+
 ## 0.2.2 — 2026-12-04
 
 修「老会话一直 400、新会话正常」：

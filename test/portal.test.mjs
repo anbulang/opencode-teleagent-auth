@@ -27,10 +27,13 @@ import {
   appPaths,
   currentScope,
   userIdFromScope,
+  ownerPointer,
+  accountUserIds,
   cookieDbCandidates,
   findCookieDb,
   readCookieValues,
   readPortalAuth,
+  portalCookieFailure,
   portalRequest,
   fetchPoints,
   fetchDailyStatus,
@@ -138,13 +141,19 @@ describe('appPaths / cookieDbCandidates / findCookieDb', () => {
   })
 
   it('指定 scope 时：Partitions 优先，且**不包含**主 Cookie 库', () => {
-    const list = cookieDbCandidates('/h', 'v1_public_2092131099330392064')
-    expect(list.length).toBe(4)
-    expect(list[0]).toBe(path.join('/h', '.local', 'share', 'TeleAgent', 'Partitions', 'owner%3Av1_public_2092131099330392064', 'Network', 'Cookies'))
-    expect(list[1]).toBe(path.join('/h', '.local', 'share', 'TeleAgent', 'Partitions', 'owner%3Av1_public_2092131099330392064', 'Cookies'))
-    expect(list[2]).toBe(path.join('/h', '.local', 'share', 'TeleAgent', 'Partitions', 'owner:v1_public_2092131099330392064', 'Network', 'Cookies'))
-    expect(list[3]).toBe(path.join('/h', '.local', 'share', 'TeleAgent', 'Partitions', 'owner:v1_public_2092131099330392064', 'Cookies'))
-    expect(list).not.toContain(path.join('/h', '.local', 'share', 'TeleAgent', 'Cookies'))
+    const { home, userData, cleanup } = makeHome()
+    try {
+      const scope = 'v1_public_2092131099330392064'
+      // Windows 不允许目录名带 ':'；真实安装里是 URL 编码的 owner%3A 形式。
+      fs.mkdirSync(path.join(userData, 'Partitions', `owner%3A${scope}`), { recursive: true })
+      const list = cookieDbCandidates(home, scope)
+      expect(list).toEqual([
+        path.join(userData, 'Partitions', `owner%3A${scope}`, 'Network', 'Cookies'),
+        path.join(userData, 'Partitions', `owner%3A${scope}`, 'Cookies'),
+      ])
+      expect(list).not.toContain(path.join(userData, 'Cookies'))
+      expect(list).not.toContain(path.join(userData, 'Network', 'Cookies'))
+    } finally { cleanup() }
   })
 
   it('未指定 scope 时才回落到主 Cookie 库', () => {
@@ -158,11 +167,11 @@ describe('appPaths / cookieDbCandidates / findCookieDb', () => {
   it('findCookieDb 返回第一个存在的路径，都不存在返回 null', () => {
     const { home, userData, cleanup } = makeHome()
     try {
-      expect(findCookieDb(home, 'scope_a')).toBeNull()
+      expect(findCookieDb(home)).toBeNull()
       touch(path.join(userData, 'Cookies'))
       expect(findCookieDb(home)).toBe(path.join(userData, 'Cookies'))
-      const partition = touch(path.join(userData, 'Partitions', 'owner%3Ascope_a', 'Cookies'))
-      expect(findCookieDb(home, 'scope_a')).toBe(partition)
+      const partition = touch(path.join(userData, 'Partitions', 'owner%3Av1_public_123', 'Network', 'Cookies'))
+      expect(findCookieDb(home, 'v1_public_123')).toBe(partition)
     } finally {
       cleanup()
     }
@@ -302,6 +311,43 @@ describe('readPortalAuth', () => {
     }
   })
 
+  it('3.x：账号目录名（w5_*）与分区名不一致时，按 current-owner.userId 找分区', () => {
+    const { home, userData, cleanup } = makeHome()
+    try {
+      const userId = '123456789'
+      const ownerDir = `w5_yxfwii_${userId}`
+      fs.writeFileSync(path.join(userData, 'current-owner.json'), JSON.stringify({ ownerDir, userId }))
+      const db = touch(path.join(userData, 'Partitions', `owner%3Av1_public_${userId}`, 'Network', 'Cookies'))
+      fs.writeFileSync(db, 'operationToken|three-x-token\n')
+      const options = { run: ({ dbPath }) => fs.readFileSync(dbPath, 'utf8') }
+      expect(ownerPointer(home)).toEqual({ userId, ownerDir })
+      expect(accountUserIds(home, ownerDir)).toEqual([userId])
+      expect(readPortalAuth(home, undefined, options)).toEqual({
+        userId, operationToken: 'three-x-token', operToken: '', scope: ownerDir, source: db,
+      })
+      expect(readPortalAuth(home, ownerDir, options)).toMatchObject({ userId, operationToken: 'three-x-token', source: db })
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('显式指定别的账号时：不带上当前账号的 userId，也不读主库或其他账号的分区', () => {
+    const { home, userData, cleanup } = makeHome()
+    try {
+      fs.writeFileSync(path.join(userData, 'current-owner.json'), JSON.stringify({ ownerDir: 'w5_cur_111', userId: '111' }))
+      expect(accountUserIds(home, 'w5_other_222')).toEqual(['222'])
+      const other = touch(path.join(userData, 'Partitions', 'owner%3Av1_public_111', 'Cookies'))
+      fs.writeFileSync(other, 'operationToken|other-account\n')
+      const main = touch(path.join(userData, 'Cookies'))
+      fs.writeFileSync(main, 'operationToken|main-account\n')
+      expect(readPortalAuth(home, 'v1_public_222', {
+        run: ({ dbPath }) => fs.readFileSync(dbPath, 'utf8'),
+      })).toBeNull()
+    } finally {
+      cleanup()
+    }
+  })
+
   it('原实现修过的 bug：指定 scope 时**绝不**回落到主 Cookie 库', () => {
     const { home, userData, cleanup } = makeHome()
     try {
@@ -344,7 +390,7 @@ describe('readPortalAuth', () => {
       fs.writeFileSync(partition, 'operationToken|selected-account\n')
       fs.writeFileSync(main, 'operationToken|another-account\n')
       expect(readPortalAuth(home, undefined, { run: ({ dbPath }) => fs.readFileSync(dbPath, 'utf8') })).toEqual({
-        userId: '123', operationToken: 'selected-account', operToken: '', source: partition,
+        userId: '123', operationToken: 'selected-account', operToken: '', scope, source: partition,
       })
     } finally { cleanup() }
   })
@@ -359,7 +405,7 @@ describe('readPortalAuth', () => {
       fs.writeFileSync(network, 'operationToken|migrated-account\n')
       fs.writeFileSync(legacy, 'operationToken|stale-account\n')
       expect(readPortalAuth(home, scope, { run: ({ dbPath }) => fs.readFileSync(dbPath, 'utf8') })).toEqual({
-        userId: '123', operationToken: 'migrated-account', operToken: '', source: network,
+        userId: '123', operationToken: 'migrated-account', operToken: '', scope, source: network,
       })
     } finally { cleanup() }
   })
@@ -371,7 +417,7 @@ describe('readPortalAuth', () => {
       const network = touch(path.join(userData, 'Network', 'Cookies'))
       fs.writeFileSync(network, 'operationToken|migrated-current\n')
       expect(readPortalAuth(home, undefined, { run: ({ dbPath }) => fs.readFileSync(dbPath, 'utf8') })).toEqual({
-        userId: '123', operationToken: 'migrated-current', operToken: '', source: network,
+        userId: '123', operationToken: 'migrated-current', operToken: '', scope: 'v1_public_123', source: network,
       })
       expect(readPortalAuth(home, 'v1_public_123', { run: ({ dbPath }) => fs.readFileSync(dbPath, 'utf8') })).toBeNull()
     } finally { cleanup() }
@@ -384,6 +430,23 @@ describe('readPortalAuth', () => {
       touch(path.join(userData, 'Partitions', `owner%3A${scope}`, 'Cookies'))
       const auth = readPortalAuth(home, scope, { run: () => 'operToken|def\n' })
       expect(auth).toBeNull()
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('接受父域 .teleai.com.cn 的 operation_token（3.x 写法）', () => {
+    const { home, userData, cleanup } = makeHome()
+    try {
+      const scope = 'v1_public_123'
+      touch(path.join(userData, 'Partitions', `owner%3A${scope}`, 'Cookies'))
+      const auth = readPortalAuth(home, scope, {
+        run: () => [{ name: 'operation_token', value: 'parent-domain-token', host_key: '.teleai.com.cn' }],
+      })
+      expect(auth).toMatchObject({ userId: '123', operationToken: 'parent-domain-token' })
+      expect(readCookieValues(touch(path.join(userData, 'Cookies')), {
+        run: () => [{ name: 'operation_token', value: 'x', host_key: 'evilteleai.com.cn' }],
+      })).toBeNull()
     } finally {
       cleanup()
     }
@@ -446,7 +509,7 @@ describe('portal 自定义数据目录', () => {
     const auth = readPortalAuth(fixture.home, scope, {
       run: ({ dbPath }) => fs.readFileSync(dbPath, 'utf8'),
     })
-    expect(auth).toEqual({ userId: '123', operationToken: 'custom-account', operToken: '', source: db })
+    expect(auth).toEqual({ userId: '123', operationToken: 'custom-account', operToken: '', scope, source: db })
   })
 
   it('当前账号和主 cookie 库也来自自定义数据目录', () => {
@@ -456,7 +519,7 @@ describe('portal 自定义数据目录', () => {
     const auth = readPortalAuth(fixture.home, undefined, {
       run: ({ dbPath }) => fs.readFileSync(dbPath, 'utf8'),
     })
-    expect(auth).toEqual({ userId: '456', operationToken: 'current-custom-account', operToken: '', source: db })
+    expect(auth).toEqual({ userId: '456', operationToken: 'current-custom-account', operToken: '', scope: 'v1_public_456', source: db })
   })
 
   it('指定账号缺少分区时不借用主库或默认数据根目录的 cookie', () => {

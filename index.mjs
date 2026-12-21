@@ -29,7 +29,7 @@
  * 上游对自动化流量敏感：两个账号曾因合成探测被封。插件内置并发 2 / 每分钟 20 次 /
  * 401·403 熔断 10 分钟，并且**不做**任何启动自检式的聊天请求。
  */
-import { buildModels, MODELS, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
+import { buildModels, MODELS, modelsSnapshot, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
 import {
   diagnoseCredential,
   listCredentialScopes,
@@ -42,13 +42,14 @@ import { normalizeUpstreamBody } from './lib/effort.mjs'
 import { normalizeContentBody } from './lib/content.mjs'
 import { createGuard } from './lib/guard.mjs'
 import { checkAppVersion } from './lib/installation.mjs'
-import { resolveApiKey } from './lib/apikey.mjs'
+import { resolveApiKeys } from './lib/apikey.mjs'
 import {
   readPortalAuth,
   fetchPoints,
   fetchDailyStatus,
   claimDaily,
   fetchUserCenter,
+  portalCookieFailure,
 } from './lib/portal.mjs'
 
 export const PROVIDER = 'teleagent'
@@ -246,6 +247,9 @@ export default async function TeleAgentPlugin(input = {}) {
         const scope = scopeOf(auth)
         let resolved
         let resolvedVersion
+        // 网关 apiKey 的候选下标：上游用 40105 说明「请求不像官方客户端」时
+        // 换下一个候选重试（见下方 isProviderKeyRejection）
+        let keyIndex = 0
         return {
           baseURL: TELEAI_BASE_URL,
           // magpie 会按 @ai-sdk/openai-compatible 的规则发
@@ -257,9 +261,12 @@ export default async function TeleAgentPlugin(input = {}) {
             // magpie 允许 agent 传任意 model 字符串，上游对未知 id 会静默回落到
             // 默认模型（实测：请求 chat-flash，回的却是另一个厂商的模型）。
             const asked = modelOfBody(init?.body)
-            if (asked && !MODELS.some((m) => m.id === asked)) {
+            // 模型清单跟着桌面端目录走（见 lib/models.mjs）：目录里有、静态表里
+            // 没有的模型（新上线的旗舰等）不该被这里的白名单 404 掉
+            const available = modelsSnapshot()
+            if (asked && !available.some((m) => m.id === asked)) {
               return new Response(JSON.stringify({
-                error: { message: `TeleAgent 没有模型 ${asked}（可用：${MODELS.map((m) => m.id).join(' / ')}）`, type: 'invalid_request_error' },
+                error: { message: `TeleAgent 没有模型 ${asked}（可用：${available.map((m) => m.id).join(' / ')}）`, type: 'invalid_request_error' },
               }), { status: 404, headers: { 'Content-Type': 'application/json' } })
             }
 
@@ -312,9 +319,11 @@ export default async function TeleAgentPlugin(input = {}) {
             const appVersion = installation.version
             if (resolvedVersion !== appVersion) {
               const opts = input?.magpie?.options ?? input?.magpie?.option ?? {}
-              resolved = resolveApiKey({ explicit: typeof opts.apiKey === 'string' ? opts.apiKey : undefined })
+              resolved = resolveApiKeys({ explicit: typeof opts.apiKey === 'string' ? opts.apiKey : undefined })
               resolvedVersion = appVersion
-              say(`loader：scope=${scope || '<default>'} apiKey=${resolved.source}`)
+              keyIndex = 0
+              say(`loader：scope=${scope || '<default>'} apiKey=${resolved.source}`
+                + (resolved.keys.length > 1 ? `（${resolved.keys.length} 个候选）` : ''))
             }
             const signed = createSignedFetch({
               auth: {
@@ -323,7 +332,8 @@ export default async function TeleAgentPlugin(input = {}) {
                 deviceId: device.deviceId ?? '',
                 appVersion,
               },
-              apiKey: resolved.key,
+              // 传函数：每次发请求现取，换候选时不用重建 signedFetch
+              apiKey: () => resolved.keys[keyIndex] ?? resolved.keys[0] ?? '',
               // 熔断/并发按**账号**隔离：一个账号被封不该拖住另一个
               guard: guardFor(diagnosis.scope),
               log: verbose() ? say : undefined,
@@ -344,6 +354,15 @@ export default async function TeleAgentPlugin(input = {}) {
             }
 
             let response = await send(init)
+
+            // 上游把「Authorization 不是桌面端内置 key」当成攻击特征回 40105。
+            // 桌面端字节码里有不止一个 sk- 常量（预置模型 / 其它后端），
+            // 按可信度换下一个候选重试；换完仍被拒就把上游原话交给宿主。
+            while (await isProviderKeyRejection(response) && keyIndex < resolved.keys.length - 1) {
+              keyIndex += 1
+              say(`网关 apiKey 候选 #${keyIndex} 被上游拒绝（40105），换下一个重试`)
+              response = await send(init)
+            }
 
             // 上游把请求接到了只认 text 的实例上（老会话常见）：去掉所有非文本
             // 内容块重试一次，并记住这段会话。只此一次，不会循环重发。
@@ -390,7 +409,7 @@ export default async function TeleAgentPlugin(input = {}) {
           return {
             plan: undefined,
             signIn: 'kept',
-            error: '积分暂不可用：缺少该账号的积分 cookie，请在 TeleAgent 桌面端切到该账号并打开积分页面',
+            error: portalUnavailableMessage(),
             windows: [],
           }
         }
@@ -425,7 +444,7 @@ export default async function TeleAgentPlugin(input = {}) {
         const auth = await getAuth()
         const scope = scopeOf(auth)
         const portal = safePortalAuth(scope)
-        if (!portal) return { outcome: 'failed', message: '读不到积分凭据（cookie）：在 TeleAgent 桌面端登录一次' }
+        if (!portal) return { outcome: 'failed', message: portalUnavailableMessage() }
         try {
           // 先读状态：今天已经签过就报 done（不是 failed），**不碰领取接口**
           const before = await fetchDailyStatus(portal)
@@ -446,7 +465,7 @@ export default async function TeleAgentPlugin(input = {}) {
 
     // ---------------------------------------------------- 每个账号的模型清单
     //
-    // 本机每个账号的模型都一样（同一个上游目录），所以从 `MODELS` 里按 id 补回
+    // 本机每个账号的模型都一样（同一个上游目录），所以从目录快照里按 id 补回
     // 厂商自己的字段。**`rate` 必须在 models 钩子里重新给一遍**：`config` 钩子里的
     // `rate` 只会用来构建 OpenCode 的 Model（那一层没有 rate 字段），magpie 是
     // 从 models 钩子的返回值上读 `rate` / `free` / `rateWas` 的。
@@ -454,8 +473,9 @@ export default async function TeleAgentPlugin(input = {}) {
       id: PROVIDER,
       async models(provider) {
         const out = {}
+        const knownById = new Map(modelsSnapshot().map((m) => [m.id, m]))
         for (const [id, model] of Object.entries(provider.models)) {
-          const known = MODELS.find((m) => m.id === id)
+          const known = knownById.get(id)
           out[id] = known ? { ...model, rate: known.rate } : model
         }
         return out
@@ -667,6 +687,37 @@ async function isContentTypeRejection(response) {
     return false
   }
   return CONTENT_PART_REJECTION.test(text)
+}
+
+/**
+ * 「读不到积分凭据」的可执行提示。
+ *
+ * 桌面端运行时 Electron 独占 cookie 数据库（EBUSY），这种情况用户做什么都
+ * 没用，只有先退出桌面端才能读到；它和「没登录 / 没打开过积分页」的提示语
+ * 必须分开，否则用户会一直去点签到。
+ */
+function portalUnavailableMessage() {
+  if (portalCookieFailure()?.code === 'EBUSY') {
+    return '积分暂不可用：TeleAgent 桌面端正在运行并独占 cookie 数据库。请退出桌面端（含托盘）后点刷新重新读取；模型调用不受影响'
+  }
+  return '积分暂不可用：缺少该账号的积分 cookie，请在 TeleAgent 桌面端切到该账号并打开积分页面'
+}
+
+/**
+ * 上游用 `40105 您的请求疑似攻击请求` 表示「请求不像桌面端发的」。
+ * 最可能的原因是 `Authorization` 里的网关 key 不对（版本换了常量），
+ * 所以把它和普通的 401 区分开：只有命中特征才换候选 key 重试。
+ */
+const PROVIDER_KEY_REJECTION = /40105|疑似攻击|invalid api.?key|无效的?\s*(api\s*)?(key|密钥)/i
+
+async function isProviderKeyRejection(response) {
+  const status = Number(response?.status ?? 0)
+  if (status !== 400 && status !== 401 && status !== 403) return false
+  try {
+    return PROVIDER_KEY_REJECTION.test(await response.clone().text())
+  } catch {
+    return false
+  }
 }
 
 /** 插件自己造的错误响应（统一 shape，host 会读 `error.message`） */

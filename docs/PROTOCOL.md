@@ -131,15 +131,27 @@ sig = hex(HMAC-SHA256(key, msg))
 2. 环境变量 `TELEAGENT_API_KEY`
 3. 账号配置 `~/.config/TeleAgent/users/<scope>/TeleAgent.jsonc` 的
    `provider.NewApi.options.apiKey`
-4. 桌面端安装包 `app.asar` 里的 `dist-electron/main-runtime-*.js` 常量
+4. 桌面端安装包 `app.asar` 里的内置常量：2.x 是 `dist-electron/main-runtime-*.js`，
+   3.x 是字节码 `dist-electron/main.jsc`（按 `new-api`/`newApi`/`apiKey` 锚点附近找 `sk-` 常量，
+   可能不止一个，按离锚点最近排序，请求被 `40105` 拒绝时依次换下一个候选重试）
 
 第 4 步只读本地文件的字节（asar = 16 字节 pickle 头 + JSON 头 + 顺序文件体），
 不解包、不写盘、不联网。
 
 ### 模型目录
 
-来自账号配置 `~/.config/TeleAgent/users/<scope>/TeleAgent.jsonc` 的
-`provider.NewApi.models`（客户端真正在用的那份）：
+桌面端 3.x 把账号级模型目录缓存在
+`~/.local/share/TeleAgent/users/<scope>/model-catalog.json`：
+`state.catalog.groups[]` 按 `order` 排序，组内 `models[]` 也按 `order`，每项有
+`modelID` / `displayName` / `creditMultiplier` / `limits.context` / `limits.output` /
+`tags[].label`（如「限时免费」）/ `capabilities.input.image`。
+插件取所有账号目录里 mtime 最新且非空的一份（坏 JSON 就回退内置表），
+再加静态 5 个里目录没覆盖的 id 补齐。本机 3.2.0 实测目录是 6 个
+（`chat-pro` / `chat-flagship` / `chat-flash` / `xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a`），
+与内置表并集为 8 个；目录里的倍率/显示名/限额直接作为 `rate` 与 `limit` 展示。
+
+内置的 5 个模型（目录不存在时的兜底）来自旧版账号配置
+`~/.config/TeleAgent/users/<scope>/TeleAgent.jsonc` 的 `provider.NewApi.models`：
 
 | modelID | 名称 | context | output | 图片 |
 |---|---|---|---|---|
