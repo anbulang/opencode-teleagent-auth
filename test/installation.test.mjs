@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { writeAsar } from './helpers/asar-fixture.mjs'
 
-import { findAppResources, readAsarFile, readInstalledVersion } from '../lib/installation.mjs'
+import { findAppResources, readAsarFile, readInstalledVersion, registryInstallInfo } from '../lib/installation.mjs'
 
 let dir
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'teleagent-install-')) })
@@ -16,7 +16,9 @@ function makeAsar(files) {
 
 describe('findAppResources', () => {
   const mac = { platform: 'darwin', home: '/Users/test', env: {} }
-  const win = { platform: 'win32', home: 'C:\\Users\\test', env: {} }
+  // 不查真机的注册表：显式 stub 让测试跨机器、跨平台结果稳定。
+  const exec = () => { throw Object.assign(new Error('no registry in tests'), { code: 'ENOENT' }) }
+  const win = { platform: 'win32', home: 'C:\\Users\\test', env: {}, exec }
   const files = (...names) => (file) => names.includes(file)
 
   it('finds macOS system and user Applications bundles by their ASAR', () => {
@@ -120,6 +122,84 @@ describe('readInstalledVersion', () => {
       makeAsar({ 'package.json': metadata })
       expect(readInstalledVersion({ resources: dir })).toBeUndefined()
     }
-    expect(readInstalledVersion({ platform: 'win32', env: {}, exists: () => false })).toBeUndefined()
+    expect(readInstalledVersion({
+      platform: 'win32', env: {}, exists: () => false, exec: () => { throw new Error('no registry') },
+    })).toBeUndefined()
+  })
+})
+
+describe('Windows 注册表安装记录', () => {
+  const root = 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall'
+  const key = `${root}\\TeleAgent`
+
+  it('reads install location and version from the uninstall entry', () => {
+    const calls = []
+    const exec = (args) => {
+      calls.push(args)
+      if (args.includes('DisplayName')) {
+        return [
+          `${root}\\OtherApp`,
+          '    DisplayName    REG_SZ    OtherApp',
+          '',
+          key,
+          '    DisplayName    REG_SZ    TeleAgent',
+          '',
+        ].join('\r\n')
+      }
+      if (args[1] === key) {
+        return [
+          key,
+          '    DisplayVersion    REG_SZ    3.2.0',
+          '    InstallLocation    REG_SZ    F:\\Apps\\TeleAgent',
+          '',
+        ].join('\r\n')
+      }
+      return ''
+    }
+    expect(registryInstallInfo({ platform: 'win32', exec })).toEqual({
+      dirs: ['F:\\Apps\\TeleAgent'],
+      version: '3.2.0',
+    })
+    expect(calls.some((args) => args.includes('DisplayName'))).toBe(true)
+  })
+
+  it('derives the directory from DisplayIcon and UninstallString when InstallLocation is missing', () => {
+    const exec = (args) => args.includes('DisplayName')
+      ? `HKEY_LOCAL_MACHINE\\SOFTWARE\\X\r\n    DisplayName    REG_SZ    TeleAgent\r\n`
+      : [
+        'HKEY_LOCAL_MACHINE\\SOFTWARE\\X',
+        '    DisplayIcon    REG_SZ    E:\\Apps\\TeleAgent\\TeleAgent.exe,0',
+        '    UninstallString    REG_SZ    "E:\\Apps\\TeleAgent\\Uninstall TeleAgent.exe" /allusers',
+        '',
+      ].join('\r\n')
+    expect(registryInstallInfo({ platform: 'win32', exec }).dirs).toEqual(['E:\\Apps\\TeleAgent'])
+  })
+
+  it('uses the registry as a fallback for discovering a non-default Windows install', () => {
+    const exec = (args) => args.includes('DisplayName')
+      ? 'HKEY_LOCAL_MACHINE\\SOFTWARE\\X\r\n    DisplayName    REG_SZ    TeleAgent\r\n'
+      : 'HKEY_LOCAL_MACHINE\\SOFTWARE\\X\r\n    DisplayVersion    REG_SZ    3.2.0\r\n    InstallLocation    REG_SZ    F:\\Apps\\TeleAgent\r\n'
+    const resources = 'F:\\Apps\\TeleAgent\\resources'
+    expect(findAppResources({
+      platform: 'win32',
+      home: 'C:\\Users\\test',
+      env: {},
+      exec,
+      exists: (file) => file === `${resources}\\app.asar`,
+    })).toBe(resources)
+    expect(readInstalledVersion({ platform: 'win32', env: {}, exists: () => false, exec })).toBe('3.2.0')
+  })
+
+  it('does not fall back to the registry when an explicit install path is wrong', () => {
+    const exec = (args) => args.includes('DisplayName')
+      ? 'HKEY_LOCAL_MACHINE\\SOFTWARE\\X\r\n    DisplayName    REG_SZ    TeleAgent\r\n'
+      : 'HKEY_LOCAL_MACHINE\\SOFTWARE\\X\r\n    DisplayVersion    REG_SZ    3.2.0\r\n'
+    makeAsar({ 'package.json': 'not JSON' })
+    expect(readInstalledVersion({
+      platform: 'win32', env: {}, resources: dir, exists: () => false, exec,
+    })).toBeUndefined()
+    expect(readInstalledVersion({
+      platform: 'win32', env: { TELEAGENT_APP_PATH: 'Z:\\missing' }, exists: () => false, exec,
+    })).toBeUndefined()
   })
 })

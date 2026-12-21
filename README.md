@@ -11,7 +11,7 @@
 <h1 align="center">opencode-teleagent-auth</h1>
 
 <p align="center">
-  把本机登录的 <b>TeleAgent</b>（天翼 AI 星辰超级智能体桌面端）的 5 个模型接进 <b>magpie</b>（OpenCode）。
+  把本机登录的 <b>TeleAgent</b>（天翼 AI 星辰超级智能体桌面端）的模型接进 <b>magpie</b>（OpenCode）。
   <br>
   复用桌面端已有登录态，<b>不需要注册新账号、不需要 API key</b>。
 </p>
@@ -23,7 +23,7 @@
 
 ## ✨ 特性
 
-- **5 个官方模型**：智能 / 旗舰 / 极速 / 轻量 / 轻速，上下文 400K / 100K，带图片输入与积分倍率
+- **模型跟着桌面端走**：优先读桌面端缓存的 `model-catalog.json`（3.x 的 `xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a` 等新模型自动出现），内置智能 / 旗舰 / 极速 / 轻量 / 轻速 5 个兜底
 - **无 API key 登录**：读本机 TeleAgent 登录态（macOS 钥匙串 / Windows DPAPI），点一下「读取本机登录态」
 - **请求现场签名**：每请求现读 token、现签两步 HMAC，带设备指纹，与桌面端内核一致
 - **OpenAI 兼容**：真流式、多轮、工具调用、`reasoning_content` 思维链原样交给 magpie
@@ -49,10 +49,16 @@
 图片支持是实测结论，不是上游目录的声明：`chat-lite` 会给 200 但答非所问，`chat-nano` 报
 `is not a multimodal model`，`chat-flagship` 报 `1210`，所以都按「不支持」声明。
 
+桌面端 3.x 会把账号级的模型目录写到 `~/.local/share/TeleAgent/users/<scope>/model-catalog.json`。
+插件读取所有账号中最新的一份（按 `order` 排序），显示名、积分倍率、上下文/输出上限都取自目录：
+例如 `xing4.1-preview` 标「限时免费」、`qwen4-max` 为 x2.1、`kimi-k3.1-pro-a` 为 x4.3。
+目录里没有的静态模型会补在后面，所以目录可用时是这 5 个加新模型的并集；目录不存在时退回上表。
+目录里的 `capabilities.input.image` 只用于新模型；内置的 `chat-pro` / `chat-flash` 仍按实测声明支持图片。
+
 ## 前置条件
 
 1. macOS 或 Windows（0.2.0 起支持 Windows；Linux 尚未适配）
-2. TeleAgent 桌面端 **2.7.1 或更高版本**，已安装并**登录**，与 magpie 使用同一个操作系统用户
+2. TeleAgent 桌面端 **2.7.1 或更高版本**（已适配 3.2.0），已安装并**登录**，与 magpie 使用同一个操作系统用户
 3. magpie **0.1.684+**（`magpie --version`）；更早的版本模型能用，但积分与签到不跑
 4. macOS 首次读取时允许钥匙串授权；Windows 使用系统自带的 Windows PowerShell 和 DPAPI
 
@@ -63,7 +69,8 @@
 插件从安装包读取实际版本。版本低于 2.7.1 或无法读取时，插件会拦截账号接入、模型调用、积分查询和签到。
 
 Windows 数据目录是 `%USERPROFILE%\.local\share\TeleAgent`。安装资源会从用户的
-`AppData\Local\Programs\TeleAgent`、系统的 `Program Files\TeleAgent` 等位置查找。
+`AppData\Local\Programs\TeleAgent`、系统的 `Program Files\TeleAgent`、以及 Windows 卸载登记
+（`HKLM/HKCU ...\Uninstall` 的 `InstallLocation` / `DisplayIcon` / `UninstallString`）等位置查找。
 如果安装在其他位置，可在启动 magpie 的同一个 PowerShell 中指定：
 
 ```powershell
@@ -302,7 +309,7 @@ sig = hex(HMAC-SHA256(key, msg))
 | `lib/installation.mjs` | Windows/macOS 安装路径、ASAR 内容与版本读取 |
 | `lib/sign.mjs` | 两步 HMAC、请求头组装、按账号签名的 fetch |
 | `lib/guard.mjs` | 并发 / 每分钟 / 熔断 / 空闲回调 |
-| `lib/models.mjs` | 5 个模型目录与 `buildModels()` |
+| `lib/models.mjs` | 内置 5 个模型、桌面端 `model-catalog.json` 读取与 `buildModels()` |
 | `lib/apikey.mjs` | 网关 apiKey 四级解析 |
 | `lib/portal.mjs` | 积分与签到（网络与 sqlite 可注入） |
 | `docs/PROTOCOL.md` | 协议笔记：签名 / 凭据 / portal / 封号复盘（本仓库唯一知识来源） |
@@ -380,7 +387,7 @@ magpie provider test teleagent  # 3. 链路通不通（一次真实请求，花�
 | 「凭据解密失败」 | 桌面端版本变了，加密格式不匹配 | 更新桌面端后重登；仍失败就是插件要适配 |
 | `401` / `40108` 登录过期 | 约 30 天到期，没有 refresh token | 桌面端重登 → `magpie plugin login teleagent` |
 | `40104` 签名无效 | 上游改了签名协议，或 pathname 少了 `/superCowork/sapi` | 更新插件；别反复重试换参数 |
-| `40105` 请求疑似攻击 | 网关 apiKey 没取到（桌面端版本不受支持） | 更新插件；或 `export TELEAGENT_API_KEY=<本机值>` |
+| `40105` 请求疑似攻击 | 网关 apiKey 没取到或不是当前版本内置的常量（3.x 入口是 `main.jsc` 字节码） | 更新插件；它会按可信度依次试候选 key，仍失败就 `export TELEAGENT_API_KEY=<本机值>` |
 | `40109` 账号封禁 | 模型通道被封（积分仍可读） | 停手、换账号，见「封号复盘」 |
 | `402` / `4029` 积分不足 | 余额不够 | `magpie quota` 看余额，签到，或换低倍率模型 |
 | `429` / `4290` 限流 | 请求太密 | 等一会儿；持续出现就别再循环发 |
@@ -391,8 +398,9 @@ magpie provider test teleagent  # 3. 链路通不通（一次真实请求，花�
 | `400` 且提示「该模型始终思考，不支持关闭思考」 | agent / 宿主发了上游不认的思考档位（如 `medium`） | 0.1.2 起插件会自己削成 low/high/max，升级即可 |
 | `413` 请求体过大 | 工具 schema 或附件太大 | 减工具、减附件（不是账号问题） |
 | 积分显示「不可用」，模型正常 | cookie 库没初始化 / 分区不对 | 启动桌面端，进一次积分页让它写 cookie |
+| 提示「桌面端正在运行并独占 cookie 数据库」 | Electron 以拒绝共享的方式打开了 `Partitions/.../Network/Cookies`（`EBUSY`） | 完全退出 TeleAgent（含托盘）后点刷新重新读取；模型调用不受影响 |
 | 模型列表为空 | `config` 没生效或被别的插件覆盖 | `magpie plugin --json` 看 hooks |
-| `404` 且提示「TeleAgent 没有模型 X」 | agent 传了目录外的模型 id | 用 5 个合法 id；插件本地就拦下，不打上游 |
+| `404` 且提示「TeleAgent 没有模型 X」 | agent 传了模型目录与内置表都没有的 id | 用 `config` 里列出的合法 id；插件本地就拦下，不打上游 |
 
 ### 思考档位（0.1.2 修的那一类）
 

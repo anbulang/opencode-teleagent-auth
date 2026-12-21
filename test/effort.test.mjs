@@ -113,18 +113,21 @@ describe('reasoningOfBody', () => {
 })
 
 describe('模型清单不越权声明档位', () => {
+  // 不读本机真实模型目录：这里断言的是静态 5 个模型。
+  const noCatalog = { dataRoot: path.join(os.tmpdir(), 'te-magpie-effort-test-no-data') }
+
   it('插件不声明 reasoningEfforts（magpie 的模型 schema 不读它，声明了是假的）', () => {
     // 结论来自 magpie 二进制：provider.info() 合并 config/plugin 模型时只读
     // capabilities.reasoning（布尔），档位来自它自己的 provider 配置
     // （Provider.ModelEfforts / SetModelEfforts）；`reasoningEfforts` 只出现在
     // magpie 自己的 agent 设置结构里（yaml 标签），不是插件模型字段。
-    for (const m of Object.values(buildModels())) {
+    for (const m of Object.values(buildModels(noCatalog))) {
       expect(m.reasoningEfforts).toBeUndefined()
     }
   })
 
   it('目录里的 5 个模型仍然都有 rate', () => {
-    const models = buildModels()
+    const models = buildModels(noCatalog)
     expect(Object.keys(models)).toHaveLength(5)
     for (const id of MODELS.map((m) => m.id)) expect(models[id].rate).toBeTruthy()
   })
