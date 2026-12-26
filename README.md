@@ -4,7 +4,7 @@
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-purple"></a>
   <a href="https://github.com/anbulang/opencode-teleagent-auth"><img alt="platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey"></a>
   <a href="https://github.com/anbulang/opencode-teleagent-auth"><img alt="magpie" src="https://img.shields.io/badge/magpie-0.1.684%2B-orange"></a>
-  <a href="https://github.com/anbulang/opencode-teleagent-auth"><img alt="tests" src="https://img.shields.io/badge/tests-278%20passing-brightgreen"></a>
+  <a href="https://github.com/anbulang/opencode-teleagent-auth"><img alt="tests" src="https://img.shields.io/badge/tests-289%20passing-brightgreen"></a>
   <a href="https://github.com/anbulang/opencode-teleagent-auth/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/anbulang/opencode-teleagent-auth?style=social"></a>
 </p>
 
@@ -61,6 +61,8 @@
 > 桌面端不必一直开着，但**登录态要存在**——插件读的是磁盘凭据，不是运行中的进程。
 
 插件从安装包读取实际版本。版本低于 2.7.1 或无法读取时，插件会拦截账号接入、模型调用、积分查询和签到。
+3.3.0 起主进程改为 `dist-electron/main.jsc` 字节码，插件直接从字节流读取内置网关 apiKey；
+在 Electron 宿主的 asar 虚拟路径下也能读取安装包版本与常量。
 
 Windows 数据目录是 `%USERPROFILE%\.local\share\TeleAgent`。安装资源会从用户的
 `AppData\Local\Programs\TeleAgent`、系统的 `Program Files\TeleAgent` 等位置查找。
@@ -77,6 +79,44 @@ magpie 自带 Bun，无需另外安装 sqlite3；直接用 Node 时建议 Node 2
 旧 Node 的积分查询仍需要 `sqlite3` 命令。Windows 凭据不能复制到另一系统用户下使用。
 
 ## 安装
+
+### OpenCode V2（含 OpenChamber）
+
+入口默认导出 `{ id: "teleagent", setup, server }`，同时兼容 **OpenCode V2** 与
+**magpie / OpenCode v1（≥ 1.18.29，对象入口）**：V2 走 `setup(ctx)`，v1 走
+`server(input)`（返回原来的 hooks）。入口不再导出其它函数，避免 v1 宿主把辅助
+导出误当插件调用。
+
+在全局配置 `~/.config/opencode/opencode.json`（或项目配置）加入：
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    "opencode-teleagent-auth"
+    // 或本地目录："C:/Users/<you>/Documents/opencode-teleagent-auth"
+  ]
+}
+```
+
+V2 下由 `ctx.provider.transform` 注册 5 个模型，`ctx.session.hook("http.request")`
+现读桌面端凭据并现场两步 HMAC 签名，仍保留并发 2 / 每分钟 20 / 连续 3 次
+401·403 熔断 10 分钟、内容块/思考档位归一化与本地拦截。
+
+V2 没有 magpie 的 `auth.usage` / `auth.checkin` / `keyless` 登录界面，对应能力改为：
+
+- `/teleagent-login`：检查本机已登录账号与剩余天数（凭据按需现读，无需保存账号）
+- `/teleagent-points`：查看积分余额与签到状态
+- `/teleagent-checkin`：幂等领取每日签到积分
+- 只读工具 `teleagent_points`：agent 可直接查询余额与签到状态
+
+配置保存即热加载，无需重启；确认模型列表里出现 `teleagent/chat-pro` 等 5 个模型即可。
+
+V2 下的插件选项用对象形式传：`"plugins": [{ "package": "opencode-teleagent-auth", "options": { "images": "drop", "verbose": true } }]`
+（`images: "drop"` 把图片降级成文字占位；`apiKey` 显式指定网关 key；`verbose` 在 V2 里写到服务端标准输出，
+不进 magpie 日志）。V2 下命令是 `/teleagent-*`（工具是 `teleagent_points`），不是 magpie 的 `auth.*`。
+
+### magpie（OpenCode v1）
 
 ### 方式 A：npm（推荐）
 
@@ -296,7 +336,8 @@ sig = hex(HMAC-SHA256(key, msg))
 
 | 文件 | 职责 |
 |---|---|
-| `index.mjs` | 插件入口：导出 default 函数，装配 hooks |
+| `index.mjs` | 插件入口：默认导出 `{ id, setup, server }` 双兼容对象，装配 v1 hooks |
+| `lib/v2.mjs` | OpenCode V2 适配层：`setup(ctx)` 注册 provider、`http.request` / `http.response` 钩子、工具与命令 |
 | `lib/credential.mjs` | 读 `token.json`、钥匙串解密、凭据诊断、列本机账号 |
 | `lib/windows-crypto.mjs` | Windows DPAPI 密钥解锁与 AES-GCM 凭据解密 |
 | `lib/installation.mjs` | Windows/macOS 安装路径、ASAR 内容与版本读取 |
@@ -543,7 +584,8 @@ bash scripts/sandbox.sh --real-home   # 真实 HOME：登录 + quota + 一次 pr
 `fetchImpl`）；guard → 单测（注入时钟与 `onIdle`）；入口 hooks → `magpie plugin --json`。
 **别用真实账号跑重复验证**，一次失败就够定位了。
 
-入口模块只导出一个函数（magpie 会把每个导出函数都当插件调用），辅助函数必须放 `lib/`。
+入口模块只默认导出 `{ id, setup, server }` 对象，不导出命名函数（magpie 会把入口的每个导出函数都当插件调用；
+V2 要求默认导出是普通对象，缺 `id` 或 `setup` 会被拒绝加载），辅助函数必须放 `lib/`。
 `auth.refresh` 故意没有实现：凭据里没有 refresh token，假报「刷新成功」只会让过期问题更难查；
 凭据失效时 `loader` 抛的错带 `error.signIn = 'expired'`，magpie 据此标记「需要重新登录」。
 

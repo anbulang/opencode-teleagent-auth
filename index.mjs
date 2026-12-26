@@ -50,6 +50,7 @@ import {
   claimDaily,
   fetchUserCenter,
 } from './lib/portal.mjs'
+import { setupV2 } from './lib/v2.mjs'
 
 export const PROVIDER = 'teleagent'
 
@@ -71,7 +72,7 @@ function scopeOf(auth) {
   return key
 }
 
-export default async function TeleAgentPlugin(input = {}) {
+async function TeleAgentPlugin(input = {}) {
   const log = (level, message) => {
     try { input?.client?.app?.log?.({ body: { service: 'teleagent', level, message } }) } catch { /* 忽略 */ }
   }
@@ -675,6 +676,23 @@ function jsonResponse(status, body) {
     status,
     headers: { 'Content-Type': 'application/json' },
   })
+}
+
+/**
+ * V1 + V2 双兼容入口（官方推荐形态）。
+ *
+ * - V2 读取默认导出对象的 `id` 与 `setup(ctx)`；
+ * - V1（OpenCode >= 1.18.29 / magpie）调用 `server(input)` 拿到原有 hooks；
+ * - 入口只导出一个默认对象与常量/内部表，避免 v1 宿主把其它导出函数误当插件调用。
+ */
+export default {
+  id: 'teleagent',
+  async setup(ctx) {
+    return setupV2(ctx)
+  },
+  async server(input = {}) {
+    return TeleAgentPlugin(input)
+  },
 }
 
 export const _internal = {

@@ -3,6 +3,20 @@
 本仓库与 npm 包同名，都是 `opencode-teleagent-auth`（magpie / OpenCode 的 TeleAgent 供应商插件）；
 不依赖、也不包含 DeepSeek Harness 的插件。
 
+## Unreleased — OpenCode V2 双兼容
+
+- 默认导出改为 `{ id, setup, server }`：V2 走 `setup(ctx)`，v1（OpenCode ≥ 1.18.29 / magpie）
+  走 `server(input)`；入口不再导出其它函数，符合 v1 宿主的导出约束。
+- 新增 `lib/v2.mjs`：通过 `ctx.provider.transform` 注册 5 个模型、`ctx.session.hook("http.request")`
+  现场两步 HMAC 签名与本地拦截、`http.response` 去图重试与 guard 释放、`ctx.tool.transform`
+  注册 `teleagent_points`，并提供 `/teleagent-login`、`/teleagent-points`、`/teleagent-checkin`。
+- 兼容 TeleAgent 3.3.0 的 `dist-electron/main.jsc` 字节码内置 apiKey；
+  `readAsarEntry` 兼容 Electron 下 `app.asar` 虚拟路径（EISDIR）。
+- `guard.mjs` 新增 `acquire()`（返回 `release()`，`withSlot` 复用之）：V2 在 `http.request`
+  里占并发槽、在 `http.response` 里释放，不再等响应造成死锁；请求取消（AbortSignal）立即归还，
+  10 分钟超时兜底；半开探测未 `observe()` 就结束时归还探测位，避免永久卡在「探测在途」。
+- 新增 `test/v2.test.mjs` 双兼容离线单测。
+
 ## 0.2.2 — 2026-12-04
 
 修「老会话一直 400、新会话正常」：

@@ -5,7 +5,8 @@ import path from 'node:path'
 import { Database } from 'bun:sqlite'
 import { writeAsar } from './helpers/asar-fixture.mjs'
 import { sealFixture } from './helpers/credential-fixture.mjs'
-import TeleAgentPlugin from '../index.mjs'
+import plugin from '../index.mjs'
+const TeleAgentPlugin = (...args) => plugin.server(...args)
 
 // Exercise authorize with a serialized prompt, just as the host/UI does.
 // Credentials and the keychain command are local fixtures; no real account is read.

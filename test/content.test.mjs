@@ -24,7 +24,8 @@ import path from 'node:path'
 
 import { normalizeContentBody, UPSTREAM_PART_TYPES } from '../lib/content.mjs'
 import { VISION_MODEL_IDS, visionOf } from '../lib/models.mjs'
-import TeleAgentPlugin from '../index.mjs'
+import plugin from '../index.mjs'
+const TeleAgentPlugin = (...args) => plugin.server(...args)
 import { writeAsar } from './helpers/asar-fixture.mjs'
 import { sealFixture } from './helpers/credential-fixture.mjs'
 
