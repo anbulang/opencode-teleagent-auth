@@ -22,7 +22,8 @@ import path from 'node:path'
 
 import { MODELS, TELEAI_ACCEPTED_EFFORTS, TELEAI_DEFAULT_EFFORT, buildModels } from '../lib/models.mjs'
 import { normalizeUpstreamBody, reasoningOfBody } from '../lib/effort.mjs'
-import TeleAgentPlugin from '../index.mjs'
+import plugin from '../index.mjs'
+const TeleAgentPlugin = (...args) => plugin.server(...args)
 import { writeAsar } from './helpers/asar-fixture.mjs'
 import { sealFixture } from './helpers/credential-fixture.mjs'
 

@@ -76,8 +76,18 @@ describe('readApiKeyFromAsar', () => {
     expect(readApiKeyFromAsar(bundle)).toBe('sk-testkey1234')
   })
 
-  it('文件不叫 main-runtime-*.js 时读不到（结构变了就明确失败，不乱猜）', () => {
-    const bundle = makeBundle({ 'dist-electron/main.jsc': 'id: "new-api", apiKey: "sk-shouldnot" ' })
+  it('3.3.0 字节码 main.jsc 从 new-api 锚点附近读 sk-… 常量', () => {
+    const bundle = makeBundle({ 'dist-electron/main.jsc': '\0\0new-api\0\0sk-jsckey12345\0\0useSuperAgentAuth' })
+    expect(readApiKeyFromAsar(bundle)).toBe('sk-jsckey12345')
+  })
+
+  it('main.jsc 里没有 new-api 锚点时不乱猜', () => {
+    const bundle = makeBundle({ 'dist-electron/main.jsc': 'apiKey: "sk-shouldnot" ' })
+    expect(readApiKeyFromAsar(bundle)).toBe('')
+  })
+
+  it('其它主进程文件名且无 new-api 锚点时读不到', () => {
+    const bundle = makeBundle({ 'dist-electron/other.js': 'apiKey: "sk-shouldnot" ' })
     expect(readApiKeyFromAsar(bundle)).toBe('')
   })
 

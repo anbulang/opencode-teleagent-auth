@@ -11,11 +11,12 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { writeAsar } from './helpers/asar-fixture.mjs'
 
-import TeleAgentPlugin, { PROVIDER, _internal } from '../index.mjs'
+import plugin, { PROVIDER, _internal } from '../index.mjs'
 import { MODELS } from '../lib/models.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PKG = JSON.parse(readFileSync(path.join(HERE, '..', 'package.json'), 'utf8'))
+const TeleAgentPlugin = (...args) => plugin.server(...args)
 
 async function hooks(options = {}) {
   return TeleAgentPlugin({ magpie: { options }, client: { app: { log() {} } } })
@@ -48,20 +49,21 @@ describe('package.json', () => {
 })
 
 describe('插件导出', () => {
-  it('默认导出是 async 函数（OpenCode v1 形状）', async () => {
-    expect(typeof TeleAgentPlugin).toBe('function')
+  it('默认导出对象提供 server() 返回 v1 hooks', async () => {
+    expect(typeof plugin.server).toBe('function')
     const h = await hooks()
     expect(h).toBeTruthy()
     expect(typeof h).toBe('object')
   })
 
-  it('只导出插件函数 + 常量 + _internal（不导出会被误当插件的函数）', async () => {
+  it('不导出会被 v1 宿主误当插件的函数', async () => {
     const mod = await import('../index.mjs')
     const exportedFunctions = Object.entries(mod)
       .filter(([, v]) => typeof v === 'function')
       .map(([k]) => k)
-    // default 是插件函数本身；其余函数必须收在 _internal 里
-    expect(exportedFunctions).toEqual(['default'])
+    expect(exportedFunctions).toEqual([])
+    expect(typeof mod.default.server).toBe('function')
+    expect(typeof mod.default.setup).toBe('function')
   })
 
   it('hooks 里有 config / auth / provider / chat.headers / tool', async () => {

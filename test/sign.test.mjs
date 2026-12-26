@@ -325,6 +325,49 @@ describe('createGuard', () => {
     expect(peak).toBeLessThanOrEqual(2)
   })
 
+  it('acquire() 可跨两个钩子持有并发槽：释放前第 3 个要排队，释放后放行', async () => {
+    const guard = createGuard({ maxPerMinute: 0 })
+    const done = []
+    const release1 = await guard.acquire()
+    const release2 = await guard.acquire()
+    expect(guard.snapshot().active).toBe(2)
+
+    let thirdAcquired = false
+    const third = guard.acquire().then((release) => { thirdAcquired = true; return release })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(thirdAcquired).toBe(false)
+
+    release1()
+    release1() // 幂等：重复释放不多减并发
+    const release3 = await third
+    expect(thirdAcquired).toBe(true)
+    expect(guard.snapshot().active).toBe(2)
+
+    release2(); release3()
+    expect(guard.snapshot().active).toBe(0)
+    done.push('ok')
+    expect(done).toEqual(['ok'])
+  })
+
+  it('半开探测在释放时归还探测位：未 observe（网络失败/取消）不会永久卡在「探测在途」', async () => {
+    let clock = 0
+    const guard = createGuard({ maxPerMinute: 0 }, () => clock)
+    guard.observe(401); guard.observe(401); guard.observe(401)
+    clock += 10 * 60 * 1000 + 1
+    const releaseProbe = await guard.acquire()
+    expect(() => guard.check()).toThrow(GuardBlockedError)
+    releaseProbe()
+    const releaseProbe2 = await guard.acquire()
+    releaseProbe2()
+    expect(guard.snapshot().active).toBe(0)
+  })
+
+  it('acquire() 同样受熔断约束', async () => {
+    const guard = createGuard({ maxPerMinute: 0 })
+    guard.observe(401); guard.observe(401); guard.observe(401)
+    await expect(guard.acquire()).rejects.toBeInstanceOf(GuardBlockedError)
+  })
+
   it('连续 3 次 401 → 熔断；冷却期间 check() 抛 GuardBlockedError', () => {
     let clock = 0
     const guard = createGuard({ maxPerMinute: 0 }, () => clock)
