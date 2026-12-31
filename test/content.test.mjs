@@ -40,11 +40,15 @@ describe('上游认的内容块', () => {
     expect(UPSTREAM_PART_TYPES).toEqual(['text', 'image_url'])
   })
 
-  it('visionOf 只对实测支持图片的两个模型为真', () => {
-    expect(VISION_MODEL_IDS).toEqual(['chat-pro', 'chat-flash'])
+  it('visionOf 对实测支持图片的老模型与目录声明支持图片的新模型为真', () => {
+    expect(VISION_MODEL_IDS).toEqual(['chat-pro', 'chat-flash', 'qwen4-max', 'kimi-k3.1-pro-a', 'deepseek-v4.1-flash-1214-53zmyk'])
     expect(visionOf('chat-pro')).toBe(true)
     expect(visionOf('chat-flash')).toBe(true)
+    expect(visionOf('qwen4-max')).toBe(true)
+    expect(visionOf('kimi-k3.1-pro-a')).toBe(true)
+    expect(visionOf('deepseek-v4.1-flash-1214-53zmyk')).toBe(true)
     expect(visionOf('chat-flagship')).toBe(false)
+    expect(visionOf('xing4.1-preview')).toBe(false)
     expect(visionOf('chat-lite')).toBe(false)
     expect(visionOf('chat-nano')).toBe(false)
     // 目录外的 id 按不支持处理（保守：多拦一次，不把图片发给不认识的模型）

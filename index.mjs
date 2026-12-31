@@ -29,7 +29,7 @@
  * 上游对自动化流量敏感：两个账号曾因合成探测被封。插件内置并发 2 / 每分钟 20 次 /
  * 401·403 熔断 10 分钟，并且**不做**任何启动自检式的聊天请求。
  */
-import { buildModels, MODELS, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
+import { buildModels, MODELS, modelIds, loadModels, findModel, TELEAI_BASE_URL, TELEAI_ORIGIN, visionOf } from './lib/models.mjs'
 import {
   diagnoseCredential,
   listCredentialScopes,
@@ -257,9 +257,10 @@ export default async function TeleAgentPlugin(input = {}) {
             // magpie 允许 agent 传任意 model 字符串，上游对未知 id 会静默回落到
             // 默认模型（实测：请求 chat-flash，回的却是另一个厂商的模型）。
             const asked = modelOfBody(init?.body)
-            if (asked && !MODELS.some((m) => m.id === asked)) {
+            const catalog = loadModels()
+            if (asked && !catalog.some((m) => m.id === asked)) {
               return new Response(JSON.stringify({
-                error: { message: `TeleAgent 没有模型 ${asked}（可用：${MODELS.map((m) => m.id).join(' / ')}）`, type: 'invalid_request_error' },
+                error: { message: `TeleAgent 没有模型 ${asked}（可用：${catalog.map((m) => m.id).join(' / ')}）`, type: 'invalid_request_error' },
               }), { status: 404, headers: { 'Content-Type': 'application/json' } })
             }
 
@@ -390,7 +391,7 @@ export default async function TeleAgentPlugin(input = {}) {
           return {
             plan: undefined,
             signIn: 'kept',
-            error: '积分暂不可用：缺少该账号的积分 cookie，请在 TeleAgent 桌面端切到该账号并打开积分页面',
+            error: '积分暂不可用：读不到该账号的积分凭据，请在 TeleAgent 桌面端登录并打开一次积分页面',
             windows: [],
           }
         }
@@ -455,8 +456,9 @@ export default async function TeleAgentPlugin(input = {}) {
       async models(provider) {
         const out = {}
         for (const [id, model] of Object.entries(provider.models)) {
-          const known = MODELS.find((m) => m.id === id)
-          out[id] = known ? { ...model, rate: known.rate } : model
+          const known = findModel(id)
+          if (!known) { out[id] = model; continue }
+          out[id] = known.free ? { ...model, free: true } : { ...model, rate: known.rate }
         }
         return out
       },

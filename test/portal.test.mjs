@@ -31,6 +31,7 @@ import {
   findCookieDb,
   readCookieValues,
   readPortalAuth,
+  tokenFromLocalStorageBytes,
   portalRequest,
   fetchPoints,
   fetchDailyStatus,
@@ -784,5 +785,46 @@ describe('隐私', () => {
     expect(JSON.stringify(logs)).not.toContain(AUTH.operationToken)
     expect(JSON.stringify(logs)).not.toContain(AUTH.operToken)
     expect(JSON.stringify(logs)).not.toContain(AUTH.userId)
+  })
+})
+
+// ---------------------------------------------------------------- localStorage 令牌兜底
+
+describe('LocalStorage 令牌解析（Cookies 被桌面端锁定时兜底）', () => {
+  const b64url = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url')
+  const jwt = (exp) => `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url({ sub: '1', exp })}.sig`
+  const varint = (n) => {
+    const out = []
+    while (n >= 0x80) { out.push((n & 0x7f) | 0x80); n = Math.floor(n / 128) }
+    out.push(n)
+    return Buffer.from(out)
+  }
+  const levelRow = (name, value, marker) => {
+    const body = marker === 0x01 ? Buffer.from(value, 'latin1') : Buffer.from(value, 'utf16le')
+    const payload = Buffer.concat([Buffer.from([marker]), body])
+    return Buffer.concat([
+      Buffer.from(`_https://agent.teleai.com.cn/^0file://\x00\x01${name}`, 'latin1'),
+      varint(payload.length),
+      payload,
+    ])
+  }
+
+  it('Latin-1（0x01）编码的 user_token 能读出来', () => {
+    const token = `Em9xR4:${jwt(Math.floor(Date.now() / 1000) + 3600)}`
+    const buf = Buffer.concat([Buffer.from('noise\x00\x01', 'latin1'), levelRow('user_token', token, 0x01), Buffer.from('tail')])
+    expect(tokenFromLocalStorageBytes(buf)).toBe(token)
+  })
+
+  it('UTF-16LE（0x00）编码的 user_token 也能读出来', () => {
+    const token = `Em9xR4:${jwt(Math.floor(Date.now() / 1000) + 3600)}`
+    expect(tokenFromLocalStorageBytes(levelRow('user_token', token, 0x00))).toBe(token)
+  })
+
+  it('已过期的令牌不用；没有令牌或内容不成形返回 null', () => {
+    const expired = `Em9xR4:${jwt(Math.floor(Date.now() / 1000) - 7200)}`
+    expect(tokenFromLocalStorageBytes(levelRow('user_token', expired, 0x01))).toBe(null)
+    expect(tokenFromLocalStorageBytes(Buffer.from('user_token', 'latin1'))).toBe(null)
+    expect(tokenFromLocalStorageBytes(Buffer.alloc(0))).toBe(null)
+    expect(tokenFromLocalStorageBytes(null)).toBe(null)
   })
 })

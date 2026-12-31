@@ -9,6 +9,9 @@
  */
 import { describe, it, expect } from 'bun:test'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 import {
   computeSignature,
@@ -17,7 +20,7 @@ import {
   createSignedFetch,
   isUpstreamHost,
 } from '../lib/sign.mjs'
-import { MODELS, buildModels, VISION_MODEL_IDS, TELEAI_BASE_URL, TELEAI_SIGNED_PATH } from '../lib/models.mjs'
+import { MODELS, loadModels, buildModels, VISION_MODEL_IDS, TELEAI_BASE_URL, TELEAI_SIGNED_PATH } from '../lib/models.mjs'
 import { createGuard, GuardBlockedError, DEFAULT_GUARD } from '../lib/guard.mjs'
 
 // ---------------------------------------------------------------- 签名
@@ -253,45 +256,95 @@ describe('createSignedFetch', () => {
 // ---------------------------------------------------------------- 模型目录
 
 describe('MODELS / buildModels', () => {
-  it('5 个模型，id 与上游一致', () => {
-    expect(MODELS.map((m) => m.id)).toEqual(['chat-pro', 'chat-flagship', 'chat-flash', 'chat-lite', 'chat-nano'])
+  const FALLBACK_IDS = ['chat-pro', 'chat-flagship', 'chat-flash', 'xing4.1-preview', 'qwen4-max', 'kimi-k3.1-pro-a', 'deepseek-v4.1-flash-1214-53zmyk']
+
+  it('兜底 7 个模型，id 与 TeleAgent 3.4.0 官方目录一致', () => {
+    expect(MODELS.map((m) => m.id)).toEqual(FALLBACK_IDS)
   })
 
-  it('上下文与输出上限来自实测目录', () => {
+  it('上下文与输出上限来自官方目录（xing 的 input 上限单独声明）', () => {
     const byId = Object.fromEntries(MODELS.map((m) => [m.id, m]))
     expect(byId['chat-pro'].contextWindow).toBe(400_000)
     expect(byId['chat-pro'].maxTokens).toBe(65_536)
-    expect(byId['chat-lite'].contextWindow).toBe(100_000)
-    // 轻量/轻速的输出上限是 16384（桌面端账号配置里的真实值）
-    expect(byId['chat-lite'].maxTokens).toBe(16_384)
-    expect(byId['chat-nano'].maxTokens).toBe(16_384)
+    expect(byId['chat-flash'].rate).toBe('x0.1')
+    expect(byId['xing4.1-preview'].contextWindow).toBe(1_024_000)
+    expect(byId['xing4.1-preview'].inputWindow).toBe(896_000)
+    expect(byId['xing4.1-preview'].maxTokens).toBe(128_000)
+    expect(byId['xing4.1-preview'].free).toBe(true)
+    expect(byId['qwen4-max'].contextWindow).toBe(1_000_000)
+    expect(byId['kimi-k3.1-pro-a'].maxTokens).toBe(65_536)
   })
 
-  it('倍率用厂商写法，且不等于 0（0 会被 magpie 当作「没有倍率」）', () => {
+  it('付费模型倍率用厂商写法且大于 0；限时免费模型不写 rate', () => {
     for (const m of MODELS) {
+      if (m.free) {
+        expect(m.rate).toBe('')
+        continue
+      }
       expect(m.rate).toMatch(/^x\d/)
       expect(Number(m.rate.slice(1))).toBeGreaterThan(0)
     }
   })
 
-  it('只有实测支持视觉的模型声明图片', () => {
-    expect(VISION_MODEL_IDS).toEqual(['chat-pro', 'chat-flash'])
+  it('实测支持视觉的老模型 + 目录声明支持图片的新模型', () => {
+    expect(VISION_MODEL_IDS).toEqual(['chat-pro', 'chat-flash', 'qwen4-max', 'kimi-k3.1-pro-a', 'deepseek-v4.1-flash-1214-53zmyk'])
     const models = buildModels()
-    expect(models['chat-pro'].modalities.input).toContain('image')
-    expect(models['chat-flash'].modalities.input).toContain('image')
-    for (const id of ['chat-flagship', 'chat-lite', 'chat-nano']) {
+    for (const id of VISION_MODEL_IDS) {
+      expect(models[id].modalities.input).toContain('image')
+      expect(models[id].attachment).toBe(true)
+    }
+    for (const id of ['chat-flagship', 'xing4.1-preview']) {
       expect(models[id].modalities.input).not.toContain('image')
       expect(models[id].attachment).toBe(false)
     }
   })
 
-  it('每个模型都带 rate / reasoning / tool_call / interleaved', () => {
+  it('每个模型都带 reasoning / tool_call / interleaved 与 low/high/max 档位', () => {
     const models = buildModels()
     for (const m of Object.values(models)) {
-      expect(m.rate).toBeTruthy()
       expect(m.reasoning).toBe(true)
       expect(m.tool_call).toBe(true)
       expect(m.interleaved.field).toBe('reasoning_content')
+      expect(Object.keys(m.variants)).toEqual(['low', 'high', 'max'])
+      if (m.free === true) expect(m.rate).toBeUndefined()
+      else expect(m.rate).toBeTruthy()
+    }
+  })
+
+  it('运行时优先读桌面端 model-catalog.json（改倍率/新增模型无需改代码）', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'te-catalog-'))
+    const prevData = process.env.TELEAGENT_DATA
+    try {
+      const data = path.join(home, 'data')
+      const scope = 'v1_public_42'
+      const dir = path.join(data, 'users', scope)
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(data, 'current-owner.json'), JSON.stringify({ ownerDir: scope }))
+      fs.writeFileSync(path.join(dir, 'model-catalog.json'), JSON.stringify({
+        state: { catalog: { groups: [
+          { key: 'preset', models: [
+            { modelID: 'chat-pro', displayName: '智能', limits: { context: 400000, output: 65536 }, creditMultiplier: '0.3' },
+          ] },
+          { key: 'frontier', models: [
+            { modelID: 'new-free', displayName: 'New Free', limits: { context: 1000000, input: 800000, output: 128000 }, tags: [{ key: 'free', label: '限时免费' }], capabilities: { attachment: true, input: { image: true } } },
+            { modelID: 'new-paid', displayName: 'New Paid', limits: { context: 1000000, output: 65536 }, creditMultiplier: '1.7', capabilities: { attachment: false, input: { image: false } } },
+          ] },
+        ] } },
+      }))
+      process.env.TELEAGENT_DATA = data
+      const models = loadModels()
+      expect(models.map((m) => m.id)).toEqual(['chat-pro', 'new-free', 'new-paid'])
+      expect(models[0].rate).toBe('x0.3')
+      expect(models[1].free).toBe(true)
+      expect(models[1].vision).toBe(true)
+      expect(models[1].inputWindow).toBe(800000)
+      expect(models[2].rate).toBe('x1.7')
+      expect(models[2].vision).toBe(false)
+      expect(buildModels()['new-free'].free).toBe(true)
+    } finally {
+      if (prevData === undefined) delete process.env.TELEAGENT_DATA
+      else process.env.TELEAGENT_DATA = prevData
+      fs.rmSync(home, { recursive: true, force: true })
     }
   })
 

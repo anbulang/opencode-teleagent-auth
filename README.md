@@ -23,7 +23,7 @@
 
 ## ✨ 特性
 
-- **5 个官方模型**：智能 / 旗舰 / 极速 / 轻量 / 轻速，上下文 400K / 100K，带图片输入与积分倍率
+- **模型目录跟随桌面端**：读取 `model-catalog.json`，含智能 / 旗舰 / 极速 三个预置档位与尝鲜组（Xing4.1-Preview 限时免费、Qwen4-Max、Kimi K3.1 Pro、DeepSeek V4.1 Flash 1214），带上下文、输出上限、图片输入、积分倍率与 `low/high/max` 思考档位
 - **无 API key 登录**：读本机 TeleAgent 登录态（macOS 钥匙串 / Windows DPAPI），点一下「读取本机登录态」
 - **请求现场签名**：每请求现读 token、现签两步 HMAC，带设备指纹，与桌面端内核一致
 - **OpenAI 兼容**：真流式、多轮、工具调用、`reasoning_content` 思维链原样交给 magpie
@@ -35,19 +35,24 @@
 
 ## 模型
 
-| modelID | 名称 | 上下文 | 输出 | 图片 | 积分倍率 |
-|---|---|---|---|---|---|
-| `chat-pro` | 智能 | 400K | 65536 | ✅ | x0.6 |
-| `chat-flagship` | 旗舰 | 400K | 65536 | ❌ | x1.0 |
-| `chat-flash` | 极速 | 400K | 65536 | ✅ | x0.2 |
-| `chat-lite` | 轻量 | 100K | 16384 | ❌ | x0.5 |
-| `chat-nano` | 轻速 | 100K | 16384 | ❌ | x0.1 |
+| modelID | 名称 | 上下文 | 输出 | 图片 | 思考档位 | 积分倍率 |
+|---|---|---|---|---|---|---|
+| `chat-pro` | 智能 | 400K | 65536 | ✅ | low/high/max | x0.3 |
+| `chat-flagship` | 旗舰 | 400K | 65536 | ❌ | low/high/max | x1.0 |
+| `chat-flash` | 极速 | 400K | 65536 | ✅ | low/high/max | x0.1 |
+| `xing4.1-preview` | Xing4.1-Preview | 1M（输入 896K） | 128000 | ❌ | low/high/max | 限时免费 |
+| `qwen4-max` | Qwen4-Max | 1M | 65536 | ✅ | low/high/max | x1.7 |
+| `kimi-k3.1-pro-a` | Kimi K3.1 Pro | 1M | 65536 | ✅ | low/high/max | x2.3 |
+| `deepseek-v4.1-flash-1214-53zmyk` | DeepSeek V4.1 Flash 1214 | 1M | 65536 | ✅ | low/high/max | x0.4 |
 
-在 magpie 里显示为 `智能 · x0.6`，倍率来自 TeleAgent 自己的模型目录。倍率是积分消耗倍率，
-**不是折扣**；输出上限前三个是 65536，`chat-lite` / `chat-nano` 是 16384。
+模型清单运行时优先读 TeleAgent 桌面端写下的 `model-catalog.json`
+（`~/.local/share/TeleAgent/users/<scope>/`，可用 `TELEAGENT_DATA` 覆盖数据目录），
+读不到时回落到内置的 7 个模型。倍率来自目录的 `creditMultiplier`，是积分消耗倍率，
+**不是折扣**；`xing4.1-preview` 带「限时免费」标签，以 `free: true` 标记、不写 `rate`。
 
-图片支持是实测结论，不是上游目录的声明：`chat-lite` 会给 200 但答非所问，`chat-nano` 报
-`is not a multimodal model`，`chat-flagship` 报 `1210`，所以都按「不支持」声明。
+视觉能力：老模型沿用实测结论（`chat-pro` / `chat-flash` 支持，`chat-flagship` 不支持 1210），
+新模型按目录的 `capabilities`（Qwen4-Max / Kimi K3.1 Pro / DeepSeek V4.1 Flash 支持图片）。
+思考档位通过 `variants: { low, high, max }` 声明，与上游实际接受的三档一致。
 
 ## 前置条件
 

@@ -79,7 +79,7 @@ describe('插件导出', () => {
 })
 
 describe('config 钩子', () => {
-  it('声明供应商与 5 个模型', async () => {
+  it('声明供应商与 7 个模型', async () => {
     const h = await hooks()
     const cfg = {}
     await h.config(cfg)
@@ -112,7 +112,10 @@ describe('provider.models 钩子', () => {
     await h.config(cfg)
     const provider = cfg.provider[PROVIDER]
     const listed = await h.provider.models(provider)
-    for (const m of MODELS) expect(listed[m.id].rate).toBe(m.rate)
+    for (const m of MODELS) {
+      if (m.free) expect(listed[m.id].free).toBe(true)
+      else expect(listed[m.id].rate).toBe(m.rate)
+    }
   })
 
   it('不认识的模型原样返回（不丢字段、不抛）', async () => {

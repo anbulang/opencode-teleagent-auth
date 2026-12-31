@@ -123,10 +123,14 @@ describe('模型清单不越权声明档位', () => {
     }
   })
 
-  it('目录里的 5 个模型仍然都有 rate', () => {
+  it('目录里的 7 个模型（兜底）都有 rate 或标了免费，并只通过 variants 声明 low/high/max', () => {
     const models = buildModels()
-    expect(Object.keys(models)).toHaveLength(5)
-    for (const id of MODELS.map((m) => m.id)) expect(models[id].rate).toBeTruthy()
+    expect(Object.keys(models)).toHaveLength(7)
+    for (const id of MODELS.map((m) => m.id)) {
+      expect(Object.keys(models[id].variants)).toEqual(['low', 'high', 'max'])
+      if (models[id].free === true) expect(models[id].rate).toBeUndefined()
+      else expect(models[id].rate).toBeTruthy()
+    }
   })
 })
 

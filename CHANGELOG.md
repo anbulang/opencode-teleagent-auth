@@ -3,6 +3,23 @@
 本仓库与 npm 包同名，都是 `opencode-teleagent-auth`（magpie / OpenCode 的 TeleAgent 供应商插件）；
 不依赖、也不包含 DeepSeek Harness 的插件。
 
+## 未发布 — 2026-12-31
+
+适配 TeleAgent 3.4.0 桌面端：
+
+- **模型目录动态读取**：优先读桌面端自己的服务端目录
+  `~/.local/share/TeleAgent/users/<scope>/model-catalog.json`（`state.catalog.groups[].models[]`），
+  没有时回落到内置的 7 个模型。3.4.0 的目录里是 3 个预置档位
+  （`chat-pro` 智能 x0.3 / `chat-flagship` 旗舰 x1.0 / `chat-flash` 极速 x0.1）
+  + 4 个尝鲜模型（`xing4.1-preview` 限时免费、`qwen4-max` x1.7、`kimi-k3.1-pro-a` x2.3、
+  `deepseek-v4.1-flash-1214-53zmyk` x0.4）；已下架的 `chat-lite` / `chat-nano` 移除。
+  倍率、上下文/输出上限、视觉能力、`free` 标记都以目录为准（老模型的视觉结论保留实测值）。
+- **思考档位**：模型的 `variants` 声明 `low` / `high` / `max`（上游实际接受的三档），
+  magpie 的模型设置与 `/v1/models` 的 `reasoning_levels` 不再为空。
+- **积分兜底**：TeleAgent 运行时 Windows 会独占锁定 `Cookies` 文件，读不到
+  `operationToken`；新增从账号分区的 `Local Storage/leveldb` 读 `user_token` /
+  `sso_token` / `console_token` 的兜底（cookie 优先），额度卡片与签到不再依赖关闭桌面端。
+
 ## 0.2.2 — 2026-12-04
 
 修「老会话一直 400、新会话正常」：
